@@ -1394,4 +1394,295 @@ void main() {
     await b.sync.run();
     expect(mediaPosts, 1);
   });
+
+  test(
+    'Unlocked renamed Quark episode moves to new episode in cloud document and heals stale path/episode mismatches',
+    () async {
+      resetSharedPreferencesForTest();
+      CredentialVault.resetKeyForTesting();
+      driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+      final server = <String, Map<String, dynamic>>{};
+      var revision = 0;
+      var mediaPosts = 0;
+
+      final transport = MockClient((req) async {
+        if (req.method == 'GET') {
+          final after = int.parse(req.url.queryParameters['after'] ?? '0');
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'items': server.values.where((r) => (r['revision'] as int) > after).toList()
+                ..sort((a, b) => (a['revision'] as int).compareTo(b['revision'] as int)),
+            }),
+            200,
+          );
+        }
+        final acks = <Map<String, dynamic>>[];
+        for (final record in (jsonDecode(req.body)['items'] as List).cast<Map<String, dynamic>>()) {
+          final id = '${record['kind']}:${record['key']}';
+          final old = server[id];
+          if (record['kind'] == 'media') mediaPosts++;
+          if (old?['digest'] != record['digest'] && (old?['revision'] ?? 0) == record['revision']) {
+            server[id] = {...record, 'revision': ++revision};
+          }
+          acks.add({'revision': server[id]!['revision'], 'applied': server[id]!['digest'] == record['digest']});
+        }
+        return http.Response(jsonEncode({'code': 0, 'acks': acks}), 200);
+      });
+
+      final api = CloudApiClient(baseUrl: 'http://test.invalid', accessToken: 'token', httpClient: transport);
+      final key = Uint8List.fromList(List.filled(32, 31));
+      Future<({AppDatabase db, MountManager mounts, MemberLibrarySync sync})> device(String id) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final mounts = MountManager(MountRegistry(db));
+        await db.customStatement("INSERT INTO member_sync_active VALUES(1,'alice')");
+        final sync = MemberLibrarySync(db, mounts, api, 'alice', id, key);
+        addTearDown(() async {
+          await sync.close();
+          await mounts.dispose();
+          await db.close();
+        });
+        return (db: db, mounts: mounts, sync: sync);
+      }
+
+      final a = await device('dev-a');
+      final b = await device('dev-b');
+      final c = await device('dev-c');
+
+      final session = QuarkPcSession(
+        ticket: 'pc-ticket-q',
+        uid: 'uid-q1',
+        nickname: 'Alice',
+        device: const QuarkPcDevice(utdid: 'utdid-q', machine: 'DESKTOP-Q'),
+      ).serialize();
+      await a.mounts.registry.upsert(
+        StorageMount(
+          id: 'quark_uid_q1',
+          kind: StorageKind.quark,
+          displayName: '夸克',
+          config: const {
+            MountKeys.quarkMode: 'pc',
+            MountKeys.includePaths: ['/电影电视剧'],
+          },
+          secrets: {'verifiedAccountUid': 'uid-q1', MountKeys.secretCookie: session},
+        ),
+      );
+      await b.mounts.registry.upsert(
+        StorageMount(
+          id: 'quark_uid_q1',
+          kind: StorageKind.quark,
+          displayName: '夸克',
+          config: const {
+            MountKeys.quarkMode: 'pc',
+            MountKeys.includePaths: ['/电影电视剧'],
+          },
+          secrets: {'verifiedAccountUid': 'uid-q1', MountKeys.secretCookie: session},
+        ),
+      );
+
+      final repoA = LibraryRepository(a.db);
+      final showA = await repoA.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: const Value('tmdb:show:231620'),
+          kind: 'show',
+          libraryType: 'variety',
+          tmdbId: const Value('231620'),
+          scrapedAt: const Value(1),
+          title: '现在就出发',
+          sortTitle: '现在就出发',
+          addedAt: 1,
+          updatedAt: 1,
+        ),
+      );
+      final s4A = await repoA.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: const Value('tmdb:show:231620:s4'),
+          kind: 'season',
+          libraryType: 'variety',
+          parentId: Value(showA),
+          showId: Value(showA),
+          seasonNumber: const Value(4),
+          title: 'Season 4',
+          sortTitle: 'season 4',
+          addedAt: 1,
+          updatedAt: 1,
+        ),
+      );
+      Future<int> addEpA(int ep) => repoA.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: Value('tmdb:show:231620:s4:e$ep'),
+          kind: 'episode',
+          libraryType: 'variety',
+          parentId: Value(s4A),
+          showId: Value(showA),
+          seasonNumber: const Value(4),
+          episodeNumber: Value(ep),
+          title: 'Episode $ep',
+          sortTitle: 'episode $ep',
+          addedAt: 1,
+          updatedAt: 1,
+        ),
+      );
+
+      final ep10A = await addEpA(10);
+      final ep19A = await addEpA(19);
+      final f10 = await repoA.upsertFile(
+        mountId: 'quark_uid_q1',
+        path: '/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 - S04E10 - 第 10 期.mkv',
+        remoteId: 'rid-10',
+        role: 'video',
+        scanId: 1,
+        modifiedAt: 1000,
+      );
+      await repoA.assignFile(f10, ep10A);
+      final f19 = await repoA.upsertFile(
+        mountId: 'quark_uid_q1',
+        path: '/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 第10期上.mkv',
+        remoteId: 'rid-19',
+        role: 'video',
+        scanId: 1,
+        modifiedAt: 1000,
+      );
+      await repoA.assignFile(f19, ep10A);
+      final f21 = await repoA.upsertFile(
+        mountId: 'quark_uid_q1',
+        path: '/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 第10期加更.mkv',
+        remoteId: 'rid-21',
+        role: 'video',
+        scanId: 1,
+        modifiedAt: 1000,
+      );
+      await repoA.assignFile(f21, ep10A, locked: true);
+
+      await a.sync.run();
+      await b.sync.run();
+
+      // 1) Local rename on A moves unlocked rid-19 from S04E10 to S04E19, while locked rid-21 stays on S04E10
+      //    (even if renamed on Quark, scanner preserves itemId for matchLocked files).
+      await repoA.updateFile(
+        f19,
+        LibraryFilesCompanion(
+          path: const Value('/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 - S04E19 - 第 19 期.mkv'),
+          modifiedAt: const Value(2000),
+          itemId: Value(ep19A),
+        ),
+      );
+      await repoA.updateFile(
+        f21,
+        const LibraryFilesCompanion(
+          path: Value('/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 - S04E21 - 第 21 期.mkv'),
+          modifiedAt: Value(2000),
+        ),
+      );
+
+      await a.sync.run();
+      await b.sync.run();
+      await c.sync.run();
+
+      for (final d in [a, b, c]) {
+        final docs = await documentFiles(d.db);
+        final byRemote = {for (final f in docs) f.remoteId!: f};
+        expect(byRemote['rid-10']!.syncEpisodeNumber, 10);
+        expect(byRemote['rid-19']!.syncEpisodeNumber, 19);
+        expect(byRemote['rid-21']!.syncEpisodeNumber, 10, reason: 'locked file keeps manual match');
+        expect(byRemote['rid-21']!.matchLocked, isTrue);
+        expect(byRemote['rid-21']!.path, endsWith('S04E21 - 第 21 期.mkv'));
+      }
+
+      final postsAfterRename = mediaPosts;
+      await a.sync.run();
+      await b.sync.run();
+      await c.sync.run();
+      expect(mediaPosts, postsAfterRename);
+
+      // 2) Stale historical mismatch where cloud doc already has S04E22 path under episode 10 (unlocked).
+      final f22 = await repoA.upsertFile(
+        mountId: 'quark_uid_q1',
+        path: '/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 - S04E22 - 第 22 期.mkv',
+        remoteId: 'rid-22',
+        role: 'video',
+        scanId: 3,
+        modifiedAt: 3000,
+      );
+      await repoA.assignFile(f22, ep10A);
+      await a.sync.run();
+      await b.sync.run();
+      expect(
+        (await documentFiles(b.db)).singleWhere((f) => f.remoteId == 'rid-22').syncEpisodeNumber,
+        10,
+        reason: 'simulate pre-fix cloud doc carrying S04E22 path under episode 10',
+      );
+
+      final ep22A = await addEpA(22);
+      await repoA.updateFile(f22, LibraryFilesCompanion(itemId: Value(ep22A)));
+      await a.sync.run();
+      await b.sync.run();
+      await c.sync.run();
+      for (final d in [a, b, c]) {
+        final synced22 = (await documentFiles(d.db)).singleWhere((f) => f.remoteId == 'rid-22');
+        expect(synced22.syncEpisodeNumber, 22);
+      }
+
+      // 3) Cross-device newer rename: B observes newer mtime & renamed path for rid-19 (S04E23) without local prior observation.
+      final repoB = LibraryRepository(b.db);
+      final showB = (await repoB.findByWorkKey('tmdb:show:231620'))!;
+      await repoB.documents.anchor(showB.id);
+      final s4BId = await repoB.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: const Value('tmdb:show:231620:s4'),
+          kind: 'season',
+          libraryType: 'variety',
+          parentId: Value(showB.id),
+          showId: Value(showB.id),
+          seasonNumber: const Value(4),
+          title: 'Season 4',
+          sortTitle: 'season 4',
+          addedAt: 1,
+          updatedAt: 1,
+        ),
+      );
+      final ep23B = await repoB.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: const Value('tmdb:show:231620:s4:e23'),
+          kind: 'episode',
+          libraryType: 'variety',
+          parentId: Value(s4BId),
+          showId: Value(showB.id),
+          seasonNumber: const Value(4),
+          episodeNumber: const Value(23),
+          title: 'Episode 23',
+          sortTitle: 'episode 23',
+          addedAt: 1,
+          updatedAt: 1,
+        ),
+      );
+      final f19B = await repoB.upsertFile(
+        mountId: 'quark_uid_q1',
+        path: '/电影电视剧/综艺/现在就出发 (2023)/Season 4/现在就出发 - S04E23 - 第 23 期.mkv',
+        remoteId: 'rid-19',
+        role: 'video',
+        scanId: 4,
+        modifiedAt: 4000,
+      );
+      await repoB.assignFile(f19B, ep23B);
+
+      await b.sync.run();
+      await a.sync.run();
+      await c.sync.run();
+      for (final d in [a, b, c]) {
+        final synced19 = (await documentFiles(d.db)).singleWhere((f) => f.remoteId == 'rid-19');
+        expect(synced19.syncEpisodeNumber, 23);
+        expect(synced19.modifiedAt, 4000);
+        if (d != a) {
+          expect(synced19.path, endsWith('S04E23 - 第 23 期.mkv'));
+        }
+        final docRow = await d.db
+            .customSelect("SELECT document FROM library_items WHERE media_id='tmdb:show:231620'")
+            .getSingle();
+        final doc = jsonDecode(docRow.read<String>('document')) as Map<String, dynamic>;
+        final ep23Sources = ((doc['seasons'] as Map)['4'] as Map)['23'] as Map;
+        expect((ep23Sources.values.single as Map)['path'], endsWith('S04E23 - 第 23 期.mkv'));
+      }
+    },
+  );
 }

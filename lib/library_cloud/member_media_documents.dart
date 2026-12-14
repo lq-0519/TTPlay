@@ -376,21 +376,39 @@ extension _MediaSync on MemberLibrarySync {
           var target = id, result = incoming;
           if (prior != null) {
             final upgradesNfo = previousId != null && previousId.startsWith('nfo:') && !id.startsWith('nfo:');
-            final keepRemote = !upgradesNfo && !sameTarget && (!localLocked || staleManual);
-            if (!upgradesNfo && staleManual && localLocked) {
-              lastMatchConflict = '「${raw['path']}」有两个人工匹配，已采用先同步的匹配。';
-            }
             final unchangedFacts =
                 observed != null &&
                 MemberLibrarySync._equality.equals(jsonDecode(observed.read<String>('facts')), facts);
+            final priorMtime = (prior['mtime'] as num?)?.toInt() ?? 0;
+            final incomingMtime = (facts['mtime'] as num?)?.toInt() ?? 0;
+            final localFactsChanged = observed != null && !unchangedFacts;
+            final newerRemoteRename = facts['path'] != prior['path'] && incomingMtime > priorMtime;
+            final renamedFacts = facts['path'] != prior['path'] && (localFactsChanged || newerRemoteRename);
             // Remote placement and locally observed path/size have independent lifetimes.
-            final selectedFacts = unchangedFacts || observed == null ? Map.of(prior) : Map.of(facts);
+            final selectedFacts = localFactsChanged || newerRemoteRename ? Map.of(facts) : Map.of(prior);
             if (selectedFacts['mtime'] == null && facts['mtime'] != null) {
               selectedFacts['mtime'] = facts['mtime'];
             } else if (selectedFacts['mtime'] == null &&
                 prior['mtime'] != null &&
                 selectedFacts['size'] == prior['size']) {
               selectedFacts['mtime'] = prior['mtime'];
+            }
+            final replacesUnlockedByRename = !remoteLocked && renamedFacts;
+            final correctsUnlockedEpisode = _correctsUnlockedEpisodeMismatch(
+              previousId: previousId,
+              targetId: id,
+              prior: prior,
+              incoming: incoming,
+              selectedFacts: selectedFacts,
+            );
+            final keepRemote =
+                !upgradesNfo &&
+                !replacesUnlockedByRename &&
+                !correctsUnlockedEpisode &&
+                !sameTarget &&
+                (!localLocked || staleManual);
+            if (!upgradesNfo && !replacesUnlockedByRename && !correctsUnlockedEpisode && staleManual && localLocked) {
+              lastMatchConflict = '「${raw['path']}」有两个人工匹配，已采用先同步的匹配。';
             }
             final placement = keepRemote ? prior : incoming;
             selectedFacts.remove('season');
@@ -717,4 +735,36 @@ extension _MediaSync on MemberLibrarySync {
       db.markTablesUpdated([db.libraryFiles, db.libraryItems]);
     }
   }
+}
+
+bool _correctsUnlockedEpisodeMismatch({
+  required String? previousId,
+  required String targetId,
+  required _Json prior,
+  required _Json incoming,
+  required _Json selectedFacts,
+}) {
+  if (previousId != targetId || prior['locked'] == true) return false;
+  final priorSeason = (prior['season'] as num?)?.toInt();
+  final priorEpisode = (prior['episode'] as num?)?.toInt();
+  final incomingSeason = (incoming['season'] as num?)?.toInt();
+  final incomingEpisode = (incoming['episode'] as num?)?.toInt();
+  if (priorEpisode == null || incomingEpisode == null) return false;
+  if (priorSeason == incomingSeason && priorEpisode == incomingEpisode) return false;
+  final path = selectedFacts['path'] as String?;
+  if (path == null || path.isEmpty) return false;
+  final dir = StoragePath.parent(path);
+  final folders = [
+    for (final segment in StoragePath.segments(dir).reversed.take(3)) MediaNameParser.parseFolder(segment),
+  ];
+  final parsed = MediaNameParser.parseFile(StoragePath.name(path));
+  final classified = MediaClassifier.classify(
+    file: parsed,
+    folders: folders,
+    numberedSiblings: parsed.episode != null || parsed.looseEpisode != null ? 1 : 0,
+  );
+  if (classified.kind != LibraryKinds.episode) return false;
+  final matchesIncoming = classified.season == incomingSeason && classified.episode == incomingEpisode;
+  final matchesPrior = classified.season == priorSeason && classified.episode == priorEpisode;
+  return matchesIncoming && !matchesPrior;
 }

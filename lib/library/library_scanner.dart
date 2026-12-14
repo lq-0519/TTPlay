@@ -633,13 +633,16 @@ class LibraryScanner {
         videoIds[video.path] = id;
         recordedFileIds.add(id);
         recordedCount++;
-        if (previous == null) {
+        var existing = previous;
+        if (existing == null) {
           final restored = await _repo.getFile(id);
           if (restored case LibraryFileRow(matchState: LibraryMatchStates.matched, itemId: final restoredItem?)) {
-            touchedLeafIds.add(restoredItem);
-            continue;
-          }
-          if (inheritedShowMediaId != null &&
+            if (restored.matchLocked || await _bindingMatchesClassification(restored, classified)) {
+              touchedLeafIds.add(restoredItem);
+              continue;
+            }
+            existing = restored;
+          } else if (inheritedShowMediaId != null &&
               classified.kind == LibraryKinds.episode &&
               classified.season != null &&
               classified.episode != null) {
@@ -653,14 +656,10 @@ class LibraryScanner {
             continue;
           }
         }
-        if (previous == null || previous.remoteId != video.id || previous.path == video.path) {
-          final filed = await _file(id, previous, classified);
-          if (filed.itemId case final itemId?) touchedLeafIds.add(itemId);
-          if (previous?.itemId case final prevItemId?) touchedLeafIds.add(prevItemId);
-          if (filed.addedPending) anyPendingAdded = true;
-        } else if (previous.itemId case final prevItemId?) {
-          touchedLeafIds.add(prevItemId);
-        }
+        final filed = await _file(id, existing, classified);
+        if (filed.itemId case final itemId?) touchedLeafIds.add(itemId);
+        if (existing?.itemId case final prevItemId?) touchedLeafIds.add(prevItemId);
+        if (filed.addedPending) anyPendingAdded = true;
       }
 
       for (final (:subtitle, :owner, :language) in matchSubtitles(files)) {
@@ -834,7 +833,7 @@ class LibraryScanner {
           final name = parsed[file.id]!;
           final classified = MediaClassifier.classify(file: name, folders: folders, numberedSiblings: numbered);
           final encodedParsed = jsonEncode({...name.toJson(), 'key': classified.key});
-          if (_keyOf(file.parsed) == classified.key) {
+          if (_keyOf(file.parsed) == classified.key && await _bindingMatchesClassification(file, classified)) {
             if (file.parsed != encodedParsed || file.versionLabel != classified.versionLabel) {
               await _repo.updateFile(
                 file.id,
@@ -896,7 +895,9 @@ class LibraryScanner {
         return (itemId: previous.itemId, addedPending: false);
       }
       if (previous.matchLocked) return (itemId: previous.itemId, addedPending: false);
-      if (previous.itemId != null && _keyOf(previous.parsed) == classified.key) {
+      if (previous.itemId != null &&
+          _keyOf(previous.parsed) == classified.key &&
+          await _bindingMatchesClassification(previous, classified)) {
         return (itemId: previous.itemId, addedPending: false);
       }
     }
@@ -906,6 +907,10 @@ class LibraryScanner {
         fileId,
         const LibraryFilesCompanion(itemId: Value(null), matchState: Value(LibraryMatchStates.unmatched)),
       );
+      final oldItem = previous?.itemId;
+      if (oldItem != null && await _repo.videoCount(oldItem) == 0) {
+        await _pruneOrphanedLocalItem(oldItem);
+      }
       return (itemId: null, addedPending: false);
     }
 
@@ -923,8 +928,61 @@ class LibraryScanner {
     final oldItem = previous?.itemId;
     if (oldItem != null && oldItem != itemId && await _repo.videoCount(oldItem) == 0) {
       await _repo.mergeUserState(oldItem, itemId);
+      await _pruneOrphanedLocalItem(oldItem);
     }
     return (itemId: itemId, addedPending: true);
+  }
+
+  Future<bool> _bindingMatchesClassification(LibraryFileRow previous, ClassifiedVideo classified) async {
+    final itemId = previous.itemId;
+    if (itemId == null) return false;
+    if (classified.kind != LibraryKinds.episode) return true;
+    final bound = await (_db.select(_db.libraryItems)..where((t) => t.id.equals(itemId))).getSingleOrNull();
+    if (bound == null) return false;
+    if (bound.kind != LibraryKinds.episode) return true;
+    return bound.seasonNumber == classified.season && bound.episodeNumber == classified.episode;
+  }
+
+  Future<void> _pruneOrphanedLocalItem(int itemId) async {
+    int? currentId = itemId;
+    while (currentId != null) {
+      final item = await (_db.select(_db.libraryItems)..where((t) => t.id.equals(currentId!))).getSingleOrNull();
+      if (item == null) return;
+      final protectedCloud =
+          (await _db
+                  .customSelect(
+                    'SELECT 1 FROM cloud_catalog_items WHERE item_id=? LIMIT 1',
+                    variables: [Variable.withInt(item.id)],
+                  )
+                  .get())
+              .isNotEmpty;
+      if (protectedCloud) return;
+      if (item.kind == LibraryKinds.movie || item.kind == LibraryKinds.episode) {
+        if (await _repo.videoCount(item.id) > 0) return;
+        final hasBinding =
+            (await _db
+                    .customSelect(
+                      'SELECT 1 FROM library_source_bindings WHERE item_id=? LIMIT 1',
+                      variables: [Variable.withInt(item.id)],
+                    )
+                    .get())
+                .isNotEmpty;
+        if (hasBinding) return;
+      } else {
+        final hasChild =
+            (await _db
+                    .customSelect(
+                      'SELECT 1 FROM library_catalog_entries WHERE parent_id=? LIMIT 1',
+                      variables: [Variable.withInt(item.id)],
+                    )
+                    .get())
+                .isNotEmpty;
+        if (hasChild) return;
+      }
+      final parentId = item.parentId;
+      await (_db.delete(_db.libraryItems)..where((t) => t.id.equals(item.id))).go();
+      currentId = parentId;
+    }
   }
 
   static String? _keyOf(String? parsedJson) {

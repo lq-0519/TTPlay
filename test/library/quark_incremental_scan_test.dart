@@ -788,6 +788,134 @@ void main() {
       expect(allMovies.items.map((v) => v.item.title), unorderedEquals(['Dune', 'Arrival']));
     });
   });
+
+  test('unlocked renamed Quark episode re-files to new episode on incremental scan and prunes empty episode', () async {
+    const showDir = {'fid': 'show-dir', 'file_name': '现在就出发 (2023)', 'dir': true};
+    const season4Dir = {'fid': 's4-dir', 'file_name': 'Season 4', 'dir': true};
+    var files = [
+      _file('e10', '现在就出发 - S04E10 - 第 10 期.mkv', baseline, parent: 's4-dir'),
+      _file('e19', '现在就出发 第10期上.mkv', baseline, parent: 's4-dir'),
+      _file('e99', '现在就出发 - S04E99 - 临时.mkv', baseline, parent: 's4-dir'),
+    ];
+    final nestedServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => nestedServer.close(force: true));
+    nestedServer.listen((request) async {
+      final query = request.uri.queryParameters;
+      final page = int.parse(query['_page']!);
+      final size = int.parse(query['_size']!);
+      final isSearch = request.uri.path.endsWith('/file/search');
+      final folder = query['pdir_fid'];
+      final ancestry = query['_fetch_full_path'] == '1';
+      final List<Map<String, Object>> rows;
+      if (isSearch) {
+        rows = files;
+      } else if (folder == 'library') {
+        rows = [showDir];
+      } else if (folder == 'show-dir') {
+        rows = [season4Dir];
+      } else {
+        rows = files;
+      }
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'code': 0,
+          'data': {
+            'list': rows.skip((page - 1) * size).take(size).toList(),
+            if (ancestry) 'full_path': [root, showDir, season4Dir],
+          },
+        }),
+      );
+      await request.response.close();
+    });
+    final nestedDriver = QuarkStorageDriver(
+      cookie: 'token=test&uid=1',
+      mode: QuarkMode.pc,
+      rootFolderId: 'library',
+      requestInterval: Duration.zero,
+      apiBase: Uri.parse('http://127.0.0.1:${nestedServer.port}/1/clouddrive'),
+    );
+    addTearDown(nestedDriver.close);
+
+    await scanner.scan(mount, nestedDriver);
+    Future<LibraryItemRow> boundItem(String remoteId) async {
+      final f = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == remoteId);
+      return (db.select(db.libraryItems)..where((t) => t.id.equals(f.itemId!))).getSingle();
+    }
+
+    expect((await boundItem('e10')).episodeNumber, 10);
+    expect((await boundItem('e19')).episodeNumber, 10);
+    expect((await boundItem('e99')).episodeNumber, 99);
+
+    files = [
+      _file('e19', '现在就出发 - S04E19 - 第 19 期.mkv', next, parent: 's4-dir'),
+      _file('e99', '现在就出发 - S04E20 - 第 20 期.mkv', next, parent: 's4-dir'),
+      _file('e10', '现在就出发 - S04E10 - 第 10 期.mkv', baseline, parent: 's4-dir'),
+    ];
+    await scanner.scanQuarkIncremental(mount, nestedDriver, cancel: ScanCancelToken());
+
+    final e19File = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == 'e19');
+    expect(e19File.matchState, LibraryMatchStates.pending);
+    expect((await boundItem('e10')).episodeNumber, 10);
+    expect(((await boundItem('e19')).seasonNumber, (await boundItem('e19')).episodeNumber), (4, 19));
+    expect(((await boundItem('e99')).seasonNumber, (await boundItem('e99')).episodeNumber), (4, 20));
+    final allEpisodes = await (db.select(db.libraryItems)..where((t) => t.kind.equals(LibraryKinds.episode))).get();
+    expect(allEpisodes.map((e) => e.episodeNumber), unorderedEquals([10, 19, 20]));
+  });
+
+  test('refileFromNames and full scan heal stale unlocked episode mismatch while keeping locked files', () async {
+    search = [
+      _file('e10', '现在就出发 - S04E10 - 第 10 期.mkv', baseline),
+      _file('e19', '现在就出发 - S04E19 - 第 19 期.mkv', baseline),
+      _file('e21', '现在就出发 - S04E21 - 第 21 期.mkv', baseline),
+    ];
+    seasonFiles = [...search];
+    await scanner.scan(mount, driver);
+
+    final repo = LibraryRepository(db);
+    final e10Row = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == 'e10');
+    final e19Row = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == 'e19');
+    final e21Row = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == 'e21');
+    final e10ItemId = e10Row.itemId!;
+
+    // Simulate historical corruption: parsed says S04E19/S04E21, but itemId still points to S04E10.
+    await repo.updateFile(
+      e19Row.id,
+      LibraryFilesCompanion(itemId: Value(e10ItemId), matchState: const Value(LibraryMatchStates.matched)),
+    );
+    await repo.updateFile(
+      e21Row.id,
+      LibraryFilesCompanion(
+        itemId: Value(e10ItemId),
+        matchState: const Value(LibraryMatchStates.matched),
+        matchLocked: const Value(true),
+      ),
+    );
+    await repo.pruneEmptyTitles();
+
+    final moved = await scanner.refileFromNames(mount.id);
+    expect(moved, 1);
+
+    Future<int?> episodeOf(String remoteId) async {
+      final f = (await db.select(db.libraryFiles).get()).singleWhere((r) => r.remoteId == remoteId);
+      final item = await (db.select(db.libraryItems)..where((t) => t.id.equals(f.itemId!))).getSingle();
+      return item.episodeNumber;
+    }
+
+    expect(await episodeOf('e19'), 19);
+    expect(await episodeOf('e21'), 10);
+
+    // Repeat corruption and verify a full scan also repairs unlocked e19 without touching locked e21.
+    await repo.updateFile(
+      e19Row.id,
+      LibraryFilesCompanion(itemId: Value(e10ItemId), matchState: const Value(LibraryMatchStates.matched)),
+    );
+    await repo.pruneEmptyTitles();
+    await scanner.scan(mount, driver, restart: true);
+
+    expect(await episodeOf('e19'), 19);
+    expect(await episodeOf('e21'), 10);
+  });
 }
 
 class _DriverMountManager extends MountManager {
