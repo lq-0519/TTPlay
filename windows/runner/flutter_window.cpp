@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <commctrl.h>
 #include <propkey.h>
 #include <propvarutil.h>
 #include <shobjidl.h>
@@ -23,6 +24,55 @@ static HWND g_mainHwnd = nullptr;
 // native fullscreen toggle is in flux so we don't record the fullscreen rect
 // as the user's last "normal" placement.
 static bool g_suppressPlacementSave = false;
+
+// Work around Flutter Windows accessibility crashes in flutter_windows.dll
+// (flutter/flutter#195653, #198220, #198221, #175041): any background UIA/MSAA
+// client (screenshot tools, IM clients, input helpers) sending WM_GETOBJECT
+// permanently activates AccessibilityBridge for the session, exposing release
+// null-dereference and use-after-free faults in HitTestSync / GetParent /
+// AXNodeData. Pass WM_GETOBJECT through to Flutter only when explicitly opted
+// in via TTPLAY_ENABLE_WINDOWS_A11Y=1 or when Windows reports an active screen
+// reader.
+static constexpr UINT_PTR kFlutterViewAccessibilitySubclassId = 0x54544131;  // "TTA1"
+static constexpr DWORD kUiaRootObjectId = 0xFFFFFFE7u;  // UiaRootObjectId ((int)-25)
+
+static bool ShouldAllowFlutterAccessibilityTree() {
+  static const bool env_opted_in = []() {
+    wchar_t buf[8]{};
+    const DWORD len = ::GetEnvironmentVariableW(
+        L"TTPLAY_ENABLE_WINDOWS_A11Y", buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    return len == 1 && buf[0] == L'1';
+  }();
+  if (env_opted_in) {
+    return true;
+  }
+  BOOL screen_reader_active = FALSE;
+  if (::SystemParametersInfoW(SPI_GETSCREENREADER, 0, &screen_reader_active, 0) && screen_reader_active) {
+    return true;
+  }
+  return false;
+}
+
+static LRESULT CALLBACK FlutterViewAccessibilitySubclassProc(
+    HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR subclass_id, DWORD_PTR /*ref_data*/) {
+  if (message == WM_NCDESTROY) {
+    ::RemoveWindowSubclass(hwnd, FlutterViewAccessibilitySubclassProc, subclass_id);
+    return ::DefSubclassProc(hwnd, message, wparam, lparam);
+  }
+  if (message == WM_GETOBJECT) {
+    // Mirror FlutterWindow::OnGetObject: only the lower 32 bits carry the
+    // object ID (lparam may be sign- or zero-extended on x64).
+    const DWORD obj_id = static_cast<DWORD>(static_cast<DWORD_PTR>(lparam));
+    const bool is_client_or_uia =
+        obj_id == static_cast<DWORD>(OBJID_CLIENT) || obj_id == kUiaRootObjectId;
+    if (is_client_or_uia && !ShouldAllowFlutterAccessibilityTree()) {
+      // Bypass Flutter's WndProc and return the default Win32 HWND proxy
+      // result (0) so AccessibilityBridge is never activated.
+      return ::DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+  }
+  return ::DefSubclassProc(hwnd, message, wparam, lparam);
+}
 
 static void SaveWindowPlacement(HWND hwnd);
 
@@ -204,6 +254,14 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+
+  HWND flutter_view_hwnd = flutter_controller_->view()->GetNativeWindow();
+  if (flutter_view_hwnd != nullptr &&
+      ::SetWindowSubclass(
+          flutter_view_hwnd, FlutterViewAccessibilitySubclassProc, kFlutterViewAccessibilitySubclassId, 0)) {
+    flutter_view_hwnd_ = flutter_view_hwnd;
+  }
+
   RegisterPlugins(flutter_controller_->engine());
 
   MpvPlayerPluginRegisterWithRegistrar(flutter_controller_->engine()->GetRegistrarForPlugin("MpvPlayerPlugin"));
@@ -247,6 +305,14 @@ void FlutterWindow::OnDestroy() {
 
   window_channel_ = nullptr;
   device_channel_ = nullptr;
+
+  if (flutter_view_hwnd_ != nullptr) {
+    if (::IsWindow(flutter_view_hwnd_)) {
+      ::RemoveWindowSubclass(
+          flutter_view_hwnd_, FlutterViewAccessibilitySubclassProc, kFlutterViewAccessibilitySubclassId);
+    }
+    flutter_view_hwnd_ = nullptr;
+  }
 
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
