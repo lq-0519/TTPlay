@@ -876,7 +876,14 @@ extension _VideoPlayerReloadMethods on VideoPlayerScreenState {
             if (!attempt.isCurrent) return;
             _selectedStreamQuality = targetStreamQuality;
             _commitPlaybackSession(session);
-            if (isItemChange) _serverLimitFallbackUsed = false;
+            if (isItemChange) {
+              _serverLimitFallbackUsed = false;
+              _dvP5UnreshapedFallbackUsed = false;
+              final currentPlayer = player;
+              if (currentPlayer != null) {
+                unawaited(currentPlayer.setProperty('dv-p5-unreshaped-fallback', 'no').catchError((_) {}));
+              }
+            }
           },
         );
         if (!opened) return MediaReloadOutcome.superseded;

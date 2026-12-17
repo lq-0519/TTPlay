@@ -73,4 +73,14 @@ void main() {
   test('HTTP status lines stay with the status parser and the 503 watchdog', () {
     expect(classify('https: HTTP error 503 Service Unavailable', prefix: 'ffmpeg'), isNull);
   });
+
+  test('DV P5 unsupported GPU error log classifies as dvP5UnsupportedGpu', () {
+    expect(
+      classify(
+        'Dolby Vision Profile 5 requires OpenGL ES 3.0+ (gpu-next), which this GPU does not support.',
+        prefix: 'dv-route',
+      ),
+      PlayerError.dvP5UnsupportedGpu,
+    );
+  });
 }

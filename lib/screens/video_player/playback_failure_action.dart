@@ -18,6 +18,9 @@ enum PlaybackFailureAction {
   /// Server kept refusing the stream with HTTP 503 for the whole open phase.
   serverBusyDialog,
 
+  /// Dolby Vision Profile 5 requires OpenGL ES 3.0+ (`gpu-next`), which this GPU lacks.
+  dvP5UnsupportedGpuDialog,
+
   /// A live retry already owns the player and its error UI.
   ignore,
 
@@ -68,6 +71,7 @@ PlaybackFailureAction resolvePlaybackFailureAction({
   required bool liveRetryFailed,
 }) {
   if (cause == PlayerError.audioOutputFailed) return PlaybackFailureAction.fatal;
+  if (cause == PlayerError.dvP5UnsupportedGpu) return PlaybackFailureAction.dvP5UnsupportedGpuDialog;
 
   if (!isLive && fatalHttpStatuses.contains(403)) return PlaybackFailureAction.playbackNotAllowedDialog;
 

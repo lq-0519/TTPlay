@@ -2847,6 +2847,9 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// in-place reload opens another item.
   bool _serverLimitFallbackUsed = false;
 
+  /// The DV P5 unreshaped fallback was already chosen for the item on screen.
+  bool _dvP5UnreshapedFallbackUsed = false;
+
   /// Bounds an open the server keeps answering with HTTP 503 — that loop
   /// otherwise never raises an error (#1830). Armed from [_onPlayerLog],
   /// disarmed on first frame, on every new-open reset, and in [dispose].

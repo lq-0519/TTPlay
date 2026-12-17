@@ -52,6 +52,9 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
       case PlaybackFailureAction.serverBusyDialog:
         _latchFatalPlaybackError(action);
         unawaited(_showServerBusyDialog());
+      case PlaybackFailureAction.dvP5UnsupportedGpuDialog:
+        _latchFatalPlaybackError(action, cause: err.cause);
+        unawaited(_showDvP5UnsupportedGpuDialog());
       // The bounded retry operation owns errors raised while applying/opening
       // its replacement stream. Do not let the same error close the route.
       case PlaybackFailureAction.ignore:
@@ -213,6 +216,7 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
           PlaybackFailureAction.serverLimitDialog => 'serverLimit',
           PlaybackFailureAction.mediaUnreadableDialog => 'mediaUnreadable',
           PlaybackFailureAction.serverBusyDialog => 'serverBusy',
+          PlaybackFailureAction.dvP5UnsupportedGpuDialog => 'dvP5UnsupportedGpu',
           _ => cause == PlayerError.audioOutputFailed ? 'audioOutputFailed' : 'playbackFailed',
         },
       );
@@ -447,6 +451,61 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
     if (!mounted) return;
     await showMediaUnreadableDialog(context);
     if (mounted) unawaited(_handleBackButton());
+  }
+
+  Future<void> _showDvP5UnsupportedGpuDialog() async {
+    if (!mounted) return;
+    final offerFallback = !_dvP5UnreshapedFallbackUsed && player != null;
+    final playAnyway = await showDvP5UnsupportedGpuDialog(context, offerUnreshapedFallback: offerFallback);
+    if (!mounted) return;
+    if (playAnyway && offerFallback) {
+      await _reopenAsDvP5UnreshapedFallback();
+      return;
+    }
+    unawaited(_handleBackButton());
+  }
+
+  /// Reopen the DV P5 item without `gpu-next` color reshaping on an OpenGL ES
+  /// < 3.0 GPU when the viewer explicitly accepts wrong colors.
+  Future<void> _reopenAsDvP5UnreshapedFallback() async {
+    final request = _retryRequestForFailure();
+    final currentPlayer = player;
+    if (request == null || currentPlayer == null) {
+      unawaited(_handleBackButton());
+      return;
+    }
+    _dvP5UnreshapedFallbackUsed = true;
+    try {
+      await currentPlayer.setProperty('dv-p5-unreshaped-fallback', 'yes');
+    } catch (e, st) {
+      appLogger.w('Failed to enable DV P5 unreshaped fallback', error: e, stackTrace: st);
+    }
+    final outcome = await _reloadMediaInPlace(
+      metadata: request.metadata,
+      selectedMediaIndex: request.mediaIndex,
+      selectedMediaSourceId: request.mediaSourceId,
+      qualityPreset: request.qualityPreset,
+      forceTranscode: request.forceTranscode,
+      selectedAudioStreamId: request.audioStreamId,
+      useCurrentAudioStreamSelection: false,
+      resumePosition: request.resumePosition,
+      preserveCurrentTrackSelection: true,
+      preservedAudioTrack: _sessionAudioPreference ?? _preferredAudioTrack,
+      preservedSubtitleTrack: _sessionSubtitlePreference ?? _preferredSubtitleTrack,
+      preservedSecondarySubtitleTrack: _sessionSecondarySubtitlePreference ?? _preferredSecondarySubtitleTrack,
+      showErrorUi: false,
+      reason: 'dv p5 unreshaped fallback',
+    );
+    if (!mounted) return;
+    switch (outcome) {
+      case MediaReloadOutcome.opened:
+      case MediaReloadOutcome.superseded:
+      case MediaReloadOutcome.rejected:
+        return;
+      case MediaReloadOutcome.failed:
+        _latchFatalPlaybackError(PlaybackFailureAction.dvP5UnsupportedGpuDialog);
+        unawaited(_showDvP5UnsupportedGpuDialog());
+    }
   }
 
   Future<void> _showServerBusyDialog() async {

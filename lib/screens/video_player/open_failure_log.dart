@@ -38,6 +38,8 @@ const String _outputConversionFailedLine =
     'Cannot convert decoder/filter output to any format supported by the output.';
 const String _decoderInitFailedPrefix = 'Failed to initialize a decoder for codec';
 const String _lavfiRunFailedPrefix = 'error on filtering (';
+const String _dvP5UnsupportedGpuLog =
+    'Dolby Vision Profile 5 requires OpenGL ES 3.0+ (gpu-next), which this GPU does not support.';
 const List<String> _streamInitFailedLines = [
   'Audio filter initialized failed!',
   'Error reinitializing audio.',
@@ -63,6 +65,7 @@ String? openFailureCauseFromLog({required PlayerLogLevel level, required String 
   if (level != PlayerLogLevel.error && level != PlayerLogLevel.fatal) return null;
   final line = text.trim();
   if (line == _audioOutputFailedLine) return PlayerError.audioOutputFailed;
+  if (line == _dvP5UnsupportedGpuLog) return PlayerError.dvP5UnsupportedGpu;
   if (line == _videoChainFailedLine) return PlayerError.streamInitFailed;
   if (line == _outputConversionFailedLine) return prefix == 'af' ? PlayerError.streamInitFailed : null;
   if (_streamInitFailedLines.contains(line) || line.startsWith(_decoderInitFailedPrefix)) {

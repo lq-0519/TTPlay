@@ -269,6 +269,40 @@ Future<bool> showServerLimitDialog(BuildContext context, {bool offerTranscode = 
   return transcode ?? false;
 }
 
+/// Shows the GPU-capability modal when Dolby Vision Profile 5 requires OpenGL
+/// ES 3.0+ (`gpu-next`), which the current device GPU does not support.
+/// Returns `true` when the user opts into unreshaped playback despite wrong
+/// colors, or `false` when backed out.
+Future<bool> showDvP5UnsupportedGpuDialog(BuildContext context, {bool offerUnreshapedFallback = true}) async {
+  final isZh = LocaleSettings.currentLocale.languageCode == 'zh';
+  final fallback = await showScopedDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text(isZh ? '设备不支持杜比视界 Profile 5 播放' : 'Dolby Vision Profile 5 Not Supported'),
+      content: Text(
+        isZh
+            ? '当前设备 GPU 仅支持 OpenGL ES 2.0，无法运行杜比视界 P5 所需的色彩重塑渲染（gpu-next）。建议改播 HDR10 或 SDR 片源；也可强行硬解播放（画面会严重偏绿/偏紫）。'
+            : 'This device GPU only supports OpenGL ES 2.0 and cannot run the color reshaping renderer (gpu-next) required for Dolby Vision Profile 5. Try an HDR10 or SDR source instead, or force hardware playback anyway (colors will appear green/purple).',
+      ),
+      actions: [
+        DialogActionButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          autofocus: true,
+          label: isZh ? '返回' : 'Back',
+        ),
+        if (offerUnreshapedFallback)
+          DialogActionButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            isPrimary: true,
+            style: FilledButton.styleFrom(padding: _buttonPadding, shape: _buttonShape),
+            label: isZh ? '仍要硬解播放（会偏色）' : 'Play Anyway (Wrong Colors)',
+          ),
+      ],
+    ),
+  );
+  return fallback ?? false;
+}
+
 /// Shows the server-side 404 modal: the item exists but the server cannot read
 /// the file behind it, so nothing client-side can recover the playback.
 Future<void> showMediaUnreadableDialog(BuildContext context) async {

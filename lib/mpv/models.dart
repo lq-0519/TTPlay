@@ -77,6 +77,10 @@ sealed class PlayerError with _$PlayerError {
   /// MpvEndFileDiagnostics.CAUSE_AUDIO_OUTPUT_FAILED on Android.
   static const String audioOutputFailed = 'audio-output-failed';
 
+  /// Cause tag emitted by Android MpvPlayerCore when Dolby Vision Profile 5
+  /// reshaping needs `gpu-next` on an OpenGL ES < 3.0 GPU.
+  static const String dvP5UnsupportedGpu = 'dv-p5-unsupported-gpu';
+
   /// HTTP status [logText] reports, or null when it names none.
   ///
   /// A [PlayerError] carries no status field: mpv only ever tells us the

@@ -84,6 +84,13 @@ class MpvPlayerCore private constructor(
     commandRunner: suspend (Array<String>) -> Long?
   ) : this(context, audioOnly, true, 1f, "warn", propertyWriter, commandRunner, true)
 
+  internal enum class DvP5ReshapePlan {
+    NONE,
+    RESHAPE,
+    BLOCK_UNSUPPORTED_GPU,
+    UNRESHAPED_FALLBACK,
+  }
+
   companion object {
     private const val TAG = "MpvPlayerCore"
 
@@ -238,6 +245,29 @@ class MpvPlayerCore private constructor(
      * vo=mediacodec sidesteps that entire class by never touching GLES.
      */
     internal fun initialVideoOutput(hardwareDecoding: Boolean): String = if (hardwareDecoding) "mediacodec,gpu" else "gpu,gpu-next"
+
+    /** `vo=gpu-next` (libplacebo) requires OpenGL ES 3.0+. */
+    internal const val MIN_GPU_NEXT_GLES_VERSION = 0x30000
+
+    /** Error log emitted when DV P5 reshaping needs `gpu-next` on an OpenGL ES < 3.0 GPU. */
+    internal const val DV_P5_UNSUPPORTED_GPU_LOG =
+      "Dolby Vision Profile 5 requires OpenGL ES 3.0+ (gpu-next), which this GPU does not support."
+
+    internal fun supportsGpuNext(reqGlEsVersion: Int): Boolean =
+      reqGlEsVersion == 0 || reqGlEsVersion >= MIN_GPU_NEXT_GLES_VERSION
+
+    internal fun resolveDvP5ReshapePlan(
+      doviProfile: Int?,
+      needsReshape: Boolean,
+      gpuNextSupported: Boolean,
+      allowUnreshapedFallback: Boolean,
+    ): DvP5ReshapePlan {
+      if (!needsReshape) return DvP5ReshapePlan.NONE
+      if (doviProfile == 5 && !gpuNextSupported) {
+        return if (allowUnreshapedFallback) DvP5ReshapePlan.UNRESHAPED_FALLBACK else DvP5ReshapePlan.BLOCK_UNSUPPORTED_GPU
+      }
+      return DvP5ReshapePlan.RESHAPE
+    }
 
     /**
      * The bundled FFmpeg's MediaCodec decoder options every video core
@@ -412,6 +442,15 @@ class MpvPlayerCore private constructor(
    * [applyDvReshapePolicy], read when `hwdec-current` reports the outcome
    * and by a mid-file [applyDvConversionMode]. */
   @Volatile private var pendingDvProfile: Int? = null
+
+  /** User explicitly opted in to unreshaped DV P5 playback (wrong colors) on GLES < 3.0. */
+  @Volatile private var dvP5UnreshapedFallback: Boolean = false
+
+  /** Video track was blocked (`vid=no`) because DV P5 requires `gpu-next` on an unsupported GPU. */
+  @Volatile private var vidBlockedForDvP5: Boolean = false
+
+  /** True when the device supports OpenGL ES 3.0+ (or reports 0/unknown). */
+  @Volatile private var gpuNextSupported: Boolean = true
 
   /** Whether this core already decided its GL surface colorspace; set by the
    * first `content-color-transfer` announcement ([applyContentColorTransfer]). */
@@ -1010,6 +1049,12 @@ class MpvPlayerCore private constructor(
       currentDvConversionMode = "auto"
       dvOutputAllowed = true
       pendingDvProfile = null
+      dvP5UnreshapedFallback = false
+      vidBlockedForDvP5 = false
+      val reqGlEsVersion = (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+        ?.deviceConfigurationInfo
+        ?.reqGlEsVersion ?: 0
+      gpuNextSupported = supportsGpuNext(reqGlEsVersion)
       hdrSurfaceDecided = false
       hdrDisplayActive = false
       displayHdrSupported = false
@@ -1235,6 +1280,7 @@ class MpvPlayerCore private constructor(
             hookHandler = { name ->
               if (name == "on_preloaded" && !disposing) {
                 writeOperations.run("preloaded hook") {
+                  restoreBlockedDvP5Vid()
                   val track = pendingVideoTrack(p)
                   applyDvReshapePolicy(p, track)
                   applySoftwareDecodePolicy(p, track)
@@ -1252,6 +1298,7 @@ class MpvPlayerCore private constructor(
             hookHandler = { name ->
               if (name == "on_preloaded" && !disposing) {
                 writeOperations.run("preloaded hook") {
+                  restoreBlockedDvP5Vid()
                   pendingVideoTrack(p).also { applySoftwareDvReshapeOutput(it) }
                 }
               } else {
@@ -1695,23 +1742,52 @@ class MpvPlayerCore private constructor(
     )
     val options = GpuVoPolicy.dvDecoderOptions(mode, routing.displaySupportsDv, profile, nativeP5Decoder = p5Decoder != null)
     writeDvDecoderOptions(options)
+    val plan = resolveDvP5ReshapePlan(
+      doviProfile = profile,
+      needsReshape = needs,
+      gpuNextSupported = gpuNextSupported,
+      allowUnreshapedFallback = dvP5UnreshapedFallback
+    )
     if (profile != null) {
       // Unconditional for every DV file: this line is what a wrong-colour
       // report is diagnosed from, on the device and in the uploaded log.
       // `decoder` is what FFmpeg would open for this profile were the DV
       // path enabled; `dolby_vision` is whether it is.
       val fileDecoder = if (profile == 5) p5Decoder else GpuVoPolicy.nativeDvDecoder(dvDecoderCandidates, profile)
+      val pathDesc = when (plan) {
+        DvP5ReshapePlan.RESHAPE -> "software decode + gpu-next reshaping"
+        DvP5ReshapePlan.BLOCK_UNSUPPORTED_GPU -> "blocked (GLES < 3.0)"
+        DvP5ReshapePlan.UNRESHAPED_FALLBACK -> "unreshaped hardware fallback (wrong colors)"
+        DvP5ReshapePlan.NONE -> "video plane"
+      }
       val decision = "profile=$profile mode=$mode dvOutput=${if (dvOutputAllowed) "yes" else "no"} " +
         "decoder=${fileDecoder ?: "none"} nativeP5Decoder=${p5Decoder ?: "none"} " +
-        "displayDv=$displayDvSupported dolby_vision=${if (options.dolbyVision) 1 else 0} dv_p7_mode=${options.p7Mode} " +
-        "path=${if (needs) "software decode + gpu-next reshaping" else "video plane"}"
+        "displayDv=$displayDvSupported gpuNextSupported=$gpuNextSupported " +
+        "dolby_vision=${if (options.dolbyVision) 1 else 0} dv_p7_mode=${options.p7Mode} " +
+        "path=$pathDesc"
       Log.i(TAG, "DV routing: $decision")
       emitLog("info", "dv-route", decision)
     }
-    if (holdHwdec(p, GpuVoPolicy.REASON_DV_RESHAPE, needs) && needs) {
+    if (plan == DvP5ReshapePlan.BLOCK_UNSUPPORTED_GPU) {
+      vidBlockedForDvP5 = true
+      writeProperty("vid", "no")
+      holdHwdec(p, GpuVoPolicy.REASON_DV_RESHAPE, false)
+      setGpuVoRequirement(GpuVoPolicy.REASON_DV_RESHAPE, false)
+      Log.w(TAG, DV_P5_UNSUPPORTED_GPU_LOG)
+      emitLog("error", "dv-route", DV_P5_UNSUPPORTED_GPU_LOG)
+      return
+    }
+    val effectiveNeeds = plan == DvP5ReshapePlan.RESHAPE
+    if (holdHwdec(p, GpuVoPolicy.REASON_DV_RESHAPE, effectiveNeeds) && effectiveNeeds) {
       Log.i(TAG, "DV P5 (bitstream) without native support: software decode + gpu-next reshaping")
     }
-    setGpuVoRequirement(GpuVoPolicy.REASON_DV_RESHAPE, needs)
+    setGpuVoRequirement(GpuVoPolicy.REASON_DV_RESHAPE, effectiveNeeds)
+  }
+
+  private suspend fun restoreBlockedDvP5Vid() {
+    if (!vidBlockedForDvP5) return
+    vidBlockedForDvP5 = false
+    writeProperty("vid", "auto")
   }
 
   /**
@@ -1742,9 +1818,25 @@ class MpvPlayerCore private constructor(
     pendingDvProfile = profile
     val mode = dvRouting().conversionMode
     val needs = GpuVoPolicy.needsDvReshaping(profile, mode, nativeP5Decoder = false, softwareDecode = true)
-    val output = if (needs) "gpu-next" else initialVideoOutput(hardwareDecoding = false)
+    val plan = resolveDvP5ReshapePlan(
+      doviProfile = profile,
+      needsReshape = needs,
+      gpuNextSupported = gpuNextSupported,
+      allowUnreshapedFallback = dvP5UnreshapedFallback
+    )
+    if (plan == DvP5ReshapePlan.BLOCK_UNSUPPORTED_GPU) {
+      vidBlockedForDvP5 = true
+      writeProperty("vid", "no")
+      val decision = "profile=$profile mode=$mode gpuNextSupported=$gpuNextSupported path=blocked (GLES < 3.0)"
+      Log.w(TAG, "DV routing: $decision")
+      emitLog("info", "dv-route", decision)
+      emitLog("error", "dv-route", DV_P5_UNSUPPORTED_GPU_LOG)
+      return
+    }
+    val effectiveNeeds = plan == DvP5ReshapePlan.RESHAPE
+    val output = if (effectiveNeeds) "gpu-next" else initialVideoOutput(hardwareDecoding = false)
     if (output == softwareVideoOutput) return
-    val decision = "profile=$profile mode=$mode path=software decode, vo=$output"
+    val decision = "profile=$profile mode=$mode gpuNextSupported=$gpuNextSupported path=software decode, vo=$output"
     Log.i(TAG, "DV routing: $decision")
     emitLog("info", "dv-route", decision)
     writeProperty("vo", output)
@@ -1992,8 +2084,16 @@ class MpvPlayerCore private constructor(
    */
   private fun onDecoderState(hwdecCurrent: String) {
     if (GpuVoPolicy.softwareDecodeNeedsDvReshaping(pendingDvProfile, dvRouting().conversionMode, hwdecCurrent)) {
-      Log.i(TAG, "DV P5 decoded in software (hwdec-current=$hwdecCurrent): gpu-next reshaping")
-      setGpuVoRequirement(GpuVoPolicy.REASON_DV_RESHAPE, true)
+      val plan = resolveDvP5ReshapePlan(
+        doviProfile = pendingDvProfile,
+        needsReshape = true,
+        gpuNextSupported = gpuNextSupported,
+        allowUnreshapedFallback = dvP5UnreshapedFallback
+      )
+      if (plan == DvP5ReshapePlan.RESHAPE) {
+        Log.i(TAG, "DV P5 decoded in software (hwdec-current=$hwdecCurrent): gpu-next reshaping")
+        setGpuVoRequirement(GpuVoPolicy.REASON_DV_RESHAPE, true)
+      }
     }
   }
 
@@ -2797,6 +2897,19 @@ class MpvPlayerCore private constructor(
 
     if (name == "dolby-vision-output") {
       applyDvOutput(value, onComplete)
+      return
+    }
+    if (name == "dv-p5-unreshaped-fallback") {
+      val enabled = when (value.trim().lowercase()) {
+        "yes", "true", "1" -> true
+        "no", "false", "0" -> false
+        else -> {
+          onComplete?.invoke(Result.failure(IllegalArgumentException("Invalid DV P5 fallback value: $value")))
+          return
+        }
+      }
+      dvP5UnreshapedFallback = enabled
+      onComplete?.invoke(Result.success(Unit))
       return
     }
 

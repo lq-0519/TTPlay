@@ -46,4 +46,53 @@ class MpvPlayerCoreRoutingTest {
 
     assertFalse("scale" in replaced)
   }
+
+  @Test
+  fun `supportsGpuNext requires OpenGL ES 3_0 when version is reported`() {
+    assertFalse(MpvPlayerCore.supportsGpuNext(0x20000))
+    assertFalse(MpvPlayerCore.supportsGpuNext(0x20001))
+    assertTrue(MpvPlayerCore.supportsGpuNext(0x30000))
+    assertTrue(MpvPlayerCore.supportsGpuNext(0x30002))
+    assertTrue(MpvPlayerCore.supportsGpuNext(0))
+  }
+
+  @Test
+  fun `DV P5 on GLES below 3_0 blocks unless unreshaped fallback is enabled`() {
+    assertEquals(
+      MpvPlayerCore.DvP5ReshapePlan.BLOCK_UNSUPPORTED_GPU,
+      MpvPlayerCore.resolveDvP5ReshapePlan(
+        doviProfile = 5,
+        needsReshape = true,
+        gpuNextSupported = false,
+        allowUnreshapedFallback = false
+      )
+    )
+    assertEquals(
+      MpvPlayerCore.DvP5ReshapePlan.UNRESHAPED_FALLBACK,
+      MpvPlayerCore.resolveDvP5ReshapePlan(
+        doviProfile = 5,
+        needsReshape = true,
+        gpuNextSupported = false,
+        allowUnreshapedFallback = true
+      )
+    )
+    assertEquals(
+      MpvPlayerCore.DvP5ReshapePlan.RESHAPE,
+      MpvPlayerCore.resolveDvP5ReshapePlan(
+        doviProfile = 5,
+        needsReshape = true,
+        gpuNextSupported = true,
+        allowUnreshapedFallback = false
+      )
+    )
+    assertEquals(
+      MpvPlayerCore.DvP5ReshapePlan.NONE,
+      MpvPlayerCore.resolveDvP5ReshapePlan(
+        doviProfile = 8,
+        needsReshape = false,
+        gpuNextSupported = false,
+        allowUnreshapedFallback = false
+      )
+    )
+  }
 }

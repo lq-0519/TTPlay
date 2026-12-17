@@ -154,4 +154,12 @@ void main() {
     expect(resolve(statuses: {503}), PlaybackFailureAction.fatal);
     expect(resolve(cause: 'some-decoder-fault'), PlaybackFailureAction.fatal);
   });
+
+  test('DV P5 on an unsupported GLES GPU resolves to its dedicated dialog even on live playback', () {
+    expect(resolve(cause: PlayerError.dvP5UnsupportedGpu), PlaybackFailureAction.dvP5UnsupportedGpuDialog);
+    expect(
+      resolve(cause: PlayerError.dvP5UnsupportedGpu, isLive: true),
+      PlaybackFailureAction.dvP5UnsupportedGpuDialog,
+    );
+  });
 }
