@@ -36,6 +36,7 @@ import 'package:ttplay/session/app_session_controller.dart';
 import 'package:ttplay/session/app_session_models.dart';
 import 'package:ttplay/theme/mono_theme.dart';
 import 'package:ttplay/utils/platform_detector.dart';
+import 'package:ttplay/widgets/settings_section.dart';
 
 import '../../test_helpers/io_fakes.dart';
 import '../../test_helpers/prefs.dart';
@@ -74,7 +75,7 @@ void main() {
     }
   });
 
-  testWidgets('renders wide desktop settings with left TOC sidebar and 7 vertical section anchors', (tester) async {
+  testWidgets('renders wide desktop settings with left TOC sidebar and 8 vertical section anchors', (tester) async {
     final harness = await _pumpDesktopSettings(tester);
     addTearDown(() => harness.dispose(tester));
 
@@ -88,7 +89,16 @@ void main() {
     expect(tocRect.right, lessThanOrEqualTo(contentRect.left));
 
     double prevDy = -1;
-    for (final id in const ['account', 'sources', 'playback', 'appearance', 'scraper', 'downloads', 'controls']) {
+    for (final id in const [
+      'account',
+      'sources',
+      'playback',
+      'appearance',
+      'scraper',
+      'downloads',
+      'diagnostics',
+      'controls',
+    ]) {
       final anchorFinder = find.byKey(Key('desktop_settings_toc_$id'));
       expect(anchorFinder, findsOneWidget, reason: 'missing TOC anchor: $id');
       final dy = tester.getTopLeft(anchorFinder).dy;
@@ -333,6 +343,35 @@ void main() {
     await tester.tap(find.text(t.common.cancel));
     await tester.pumpAndSettle();
     expect(secondResult, isFalse);
+  });
+
+  testWidgets('separates logs/debug section and renders desktop updates natively without SettingsGroup', (
+    tester,
+  ) async {
+    final harness = await _pumpDesktopSettings(tester);
+    addTearDown(() => harness.dispose(tester));
+
+    expect(find.byType(SettingsGroup), findsNothing);
+
+    await tester.tap(find.byKey(const Key('desktop_settings_toc_diagnostics')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('日志与调试'), findsAtLeastNWidgets(1));
+    expect(find.text(t.settings.viewLogs), findsAtLeastNWidgets(1));
+    expect(find.text(t.settings.viewLogsDescription), findsOneWidget);
+    expect(find.text(t.settings.debugLogging), findsOneWidget);
+    expect(find.text(t.settings.crashReporting), findsOneWidget);
+    expect(find.text(t.settings.autoHidePerformanceOverlay), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('desktop_settings_toc_controls')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('控制、更新与关于'), findsOneWidget);
+    expect(find.text('缓存清理与重置'), findsOneWidget);
+    expect(find.text(t.settings.checkForUpdates), findsAtLeastNWidgets(1));
+    expect(find.text(t.settings.autoCheckUpdatesOnStartup), findsOneWidget);
+    expect(find.byType(SettingsGroup), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }
 

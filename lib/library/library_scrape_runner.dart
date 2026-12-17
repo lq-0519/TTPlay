@@ -329,6 +329,7 @@ class LibraryScrapeRunner {
       final summary = await scraper.scrapePending(
         mountIds: mountIds,
         refreshMatched: refreshMatched,
+        retryMissingEpisodes: retryUnmatched,
         allowKindChange: allowKindChange,
         refreshBeforeMs: refreshBeforeMs,
         isCancelled: isCancelled,

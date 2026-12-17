@@ -21,6 +21,7 @@ import '../../providers/account_preferences_controller.dart';
 import '../../providers/libraries_provider.dart';
 import '../../providers/multi_server_provider.dart';
 import '../../providers/theme_provider.dart';
+import '../../providers/update_provider.dart';
 import '../../services/background_work_diagnostics_service.dart';
 import '../../services/dlna/dlna_receiver_service.dart';
 import '../../services/donation_service.dart';
@@ -30,14 +31,17 @@ import '../../services/settings_mutation_service.dart';
 import '../../services/settings_service.dart' as settings;
 import '../../services/supporter/supporter_mode.dart';
 import '../../services/supporter/supporter_service.dart';
+import '../../services/update_service.dart';
 import '../../storage/mount_manager.dart';
 import '../../storage/storage_mount.dart';
 import '../../theme/mono_tokens.dart';
 import '../../theme/v3_surfaces.dart';
 import '../../ttplay/ttplay_server_client.dart';
+import '../../utils/formatters.dart';
 import '../../utils/platform_detector.dart';
 import '../../utils/quality_preset_labels.dart';
 import '../../utils/snackbar_helper.dart';
+import '../../utils/update_dialog.dart';
 import '../../widgets/account_avatar.dart';
 import '../../widgets/app_icon.dart';
 import '../../widgets/settings_builder.dart';
@@ -109,7 +113,12 @@ class DesktopFlatSettingsView extends StatefulWidget {
     required this.onImportSettings,
     required this.onOpenManageLibraries,
     required this.onOpenBackgroundDiagnostics,
-    this.updateSectionBuilder,
+    this.showUpdates = false,
+    this.isCheckingForUpdate = false,
+    this.updateInfo,
+    this.onCheckForUpdates,
+    this.onShowUpdateDialog,
+    this.onCheckForDesktopUpdates,
   });
 
   final bool hasLibraries;
@@ -124,7 +133,12 @@ class DesktopFlatSettingsView extends StatefulWidget {
   final VoidCallback onImportSettings;
   final VoidCallback onOpenManageLibraries;
   final Future<void> Function(BuildContext context) onOpenBackgroundDiagnostics;
-  final Widget Function(BuildContext context)? updateSectionBuilder;
+  final bool showUpdates;
+  final bool isCheckingForUpdate;
+  final Map<String, dynamic>? updateInfo;
+  final VoidCallback? onCheckForUpdates;
+  final VoidCallback? onShowUpdateDialog;
+  final Future<void> Function(UpdateProvider updateProvider)? onCheckForDesktopUpdates;
 
   @override
   State<DesktopFlatSettingsView> createState() => _DesktopFlatSettingsViewState();
@@ -144,6 +158,7 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
     'appearance': GlobalKey(),
     'scraper': GlobalKey(),
     'downloads': GlobalKey(),
+    'diagnostics': GlobalKey(),
     'controls': GlobalKey(),
   };
 
@@ -338,7 +353,6 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
     final supporter = _maybeWatch<SupporterService>(context);
     final showThemeEditorLink =
         (supporterBuildMode != SupporterMode.off || !kReleaseMode) && (supporter?.isAvailable ?? false);
-    final updateWidget = widget.updateSectionBuilder?.call(context);
 
     return [
       _FlatSectionSpec(
@@ -1051,9 +1065,54 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
         ],
       ),
       _FlatSectionSpec(
+        id: 'diagnostics',
+        anchorLabel: '日志与调试',
+        title: '日志与调试',
+        icon: Symbols.bug_report_rounded,
+        items: [
+          _FlatItemSpec(
+            keywords: '日志 运行日志 查看 诊断 导出 logs view',
+            builder: (ctx) => _DesktopActionRow(
+              icon: Symbols.article_rounded,
+              title: t.settings.viewLogs,
+              subtitle: t.settings.viewLogsDescription,
+              actionLabel: '查看日志',
+              onPressed: () => _pushPage(ctx, title: t.settings.viewLogs, builder: (_) => const LogsScreen()),
+            ),
+          ),
+          _FlatItemSpec(
+            keywords: '调试 日志 debug logging',
+            builder: (_) => _DesktopSwitchRow(
+              pref: settings.SettingsService.enableDebugLogging,
+              icon: Symbols.bug_report_rounded,
+              title: t.settings.debugLogging,
+              subtitle: t.settings.debugLoggingDescription,
+            ),
+          ),
+          _FlatItemSpec(
+            keywords: '崩溃 上报 异常 crash reporting',
+            builder: (_) => _DesktopSwitchRow(
+              pref: settings.SettingsService.crashReporting,
+              icon: Symbols.monitoring_rounded,
+              title: t.settings.crashReporting,
+              subtitle: t.settings.crashReportingDescription,
+            ),
+          ),
+          _FlatItemSpec(
+            keywords: '性能 监控 浮窗 帧率 overlay performance',
+            builder: (_) => _DesktopSwitchRow(
+              pref: settings.SettingsService.autoHidePerformanceOverlay,
+              icon: Symbols.speed_rounded,
+              title: t.settings.autoHidePerformanceOverlay,
+              subtitle: t.settings.autoHidePerformanceOverlayDescription,
+            ),
+          ),
+        ],
+      ),
+      _FlatSectionSpec(
         id: 'controls',
         anchorLabel: '控制与关于',
-        title: '控制、备份与关于',
+        title: '控制、更新与关于',
         icon: Symbols.tune_rounded,
         items: [
           if (widget.keyboardService != null)
@@ -1092,33 +1151,6 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
               ),
             ),
           _FlatItemSpec(
-            keywords: '调试 日志 debug logging',
-            builder: (_) => _DesktopSwitchRow(
-              pref: settings.SettingsService.enableDebugLogging,
-              icon: Symbols.bug_report_rounded,
-              title: t.settings.debugLogging,
-              subtitle: t.settings.debugLoggingDescription,
-            ),
-          ),
-          _FlatItemSpec(
-            keywords: '崩溃 上报 crash reporting',
-            builder: (_) => _DesktopSwitchRow(
-              pref: settings.SettingsService.crashReporting,
-              icon: Symbols.monitoring_rounded,
-              title: t.settings.crashReporting,
-              subtitle: t.settings.crashReportingDescription,
-            ),
-          ),
-          _FlatItemSpec(
-            keywords: '性能 监控 浮窗 overlay',
-            builder: (_) => _DesktopSwitchRow(
-              pref: settings.SettingsService.autoHidePerformanceOverlay,
-              icon: Symbols.speed_rounded,
-              title: t.settings.autoHidePerformanceOverlay,
-              subtitle: t.settings.autoHidePerformanceOverlayDescription,
-            ),
-          ),
-          _FlatItemSpec(
             keywords: '导出 导入 备份 恢复 json',
             builder: (_) => _DesktopControlRow(
               icon: Symbols.backup_rounded,
@@ -1134,30 +1166,21 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
             ),
           ),
           _FlatItemSpec(
-            keywords: '日志 清理 图片缓存 重置 reset logs cache',
-            builder: (ctx) => _DesktopControlRow(
+            keywords: '清理 图片缓存 重置 reset cache',
+            builder: (_) => _DesktopControlRow(
               icon: Symbols.cleaning_services_rounded,
-              title: '运行日志、缓存清理与重置',
-              subtitle: '查看运行日志、清理海报缓存或将全部设置恢复出厂默认值',
+              title: '缓存清理与重置',
+              subtitle: '清理海报缓存或将全部设置恢复出厂默认值',
               trailing: Wrap(
                 spacing: 6,
                 children: [
-                  _DesktopPillButton(
-                    label: '查看日志',
-                    onPressed: () => _pushPage(ctx, title: t.settings.viewLogs, builder: (_) => const LogsScreen()),
-                  ),
                   _DesktopPillButton(label: '清理缓存', onPressed: widget.onClearImageCache),
                   _DesktopPillButton(label: '重置设置', onPressed: widget.onResetSettings),
                 ],
               ),
             ),
           ),
-          if (updateWidget != null)
-            _FlatItemSpec(
-              keywords: '更新 检查 版本 下载 update',
-              isCustomCard: true,
-              builder: (_) => Padding(padding: const EdgeInsets.only(top: 4), child: updateWidget),
-            ),
+          ..._buildDesktopUpdateItems(context),
           _FlatItemSpec(
             keywords: '关于 版本 ttplay about',
             builder: (ctx) => _DesktopActionRow(
@@ -1171,6 +1194,253 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
         ],
       ),
     ];
+  }
+
+  List<_FlatItemSpec> _buildDesktopUpdateItems(BuildContext context) {
+    if (!widget.showUpdates) return const [];
+    final updateProvider = _maybeWatch<UpdateProvider>(context);
+
+    if (updateProvider != null && updateProvider.isDesktopBackgroundUpdateSupported) {
+      return [
+        _FlatItemSpec(
+          keywords: '更新 检查 版本 下载 重启 update check',
+          builder: (ctx) => _buildDesktopBackgroundUpdateRow(ctx, updateProvider),
+        ),
+        _FlatItemSpec(
+          keywords: '更新 自动 检查 启动 通知 auto update',
+          builder: (_) => _DesktopSwitchRow(
+            pref: settings.SettingsService.autoCheckUpdatesOnStartup,
+            icon: Symbols.notifications_active_rounded,
+            title: t.settings.autoCheckUpdatesOnStartup,
+            subtitle: t.settings.autoCheckUpdatesOnStartupDescription,
+          ),
+        ),
+        _FlatItemSpec(
+          keywords: '更新 自动 后台 下载 download update',
+          builder: (_) => _DesktopSwitchRow(
+            pref: settings.SettingsService.autoDownloadUpdates,
+            icon: Symbols.cloud_download_rounded,
+            title: t.settings.autoDownloadUpdates,
+            subtitle: t.settings.autoDownloadUpdatesDescription,
+          ),
+        ),
+      ];
+    }
+
+    if (UpdateService.useNativeUpdater) {
+      return [
+        _FlatItemSpec(
+          keywords: '更新 检查 版本 update check',
+          builder: (_) => _DesktopActionRow(
+            icon: Symbols.system_update_rounded,
+            title: t.settings.checkForUpdates,
+            subtitle: '通过系统更新组件检查最新版本',
+            actionLabel: t.settings.checkForUpdates,
+            onPressed: () => UpdateService.checkForUpdatesNative(inBackground: false),
+          ),
+        ),
+        _FlatItemSpec(
+          keywords: '更新 自动 检查 启动 通知 auto update',
+          builder: (_) => _DesktopSwitchRow(
+            pref: settings.SettingsService.autoCheckUpdatesOnStartup,
+            icon: Symbols.notifications_active_rounded,
+            title: t.settings.autoCheckUpdatesOnStartup,
+            subtitle: t.settings.autoCheckUpdatesOnStartupDescription,
+          ),
+        ),
+      ];
+    }
+
+    final hasUpdate = widget.updateInfo != null && widget.updateInfo!['hasUpdate'] == true;
+    final latestVersion = (widget.updateInfo?['latestVersion'] as String?) ?? '';
+    return [
+      _FlatItemSpec(
+        keywords: '更新 检查 版本 update check',
+        builder: (_) => _DesktopControlRow(
+          icon: hasUpdate ? Symbols.system_update_rounded : Symbols.check_circle_rounded,
+          iconColor: hasUpdate ? Colors.orange : null,
+          title: hasUpdate ? t.settings.updateAvailable : t.settings.checkForUpdates,
+          subtitle: hasUpdate ? t.update.versionAvailable(version: latestVersion) : '检查是否有新的客户端版本可用',
+          trailing: _DesktopPillButton(
+            label: hasUpdate ? t.update.viewRelease : t.settings.checkForUpdates,
+            active: hasUpdate,
+            loading: widget.isCheckingForUpdate,
+            enabled: !widget.isCheckingForUpdate,
+            onPressed: () {
+              if (hasUpdate) {
+                widget.onShowUpdateDialog?.call();
+              } else {
+                widget.onCheckForUpdates?.call();
+              }
+            },
+          ),
+        ),
+      ),
+      _FlatItemSpec(
+        keywords: '更新 自动 检查 启动 通知 auto update',
+        builder: (_) => _DesktopSwitchRow(
+          pref: settings.SettingsService.autoCheckUpdatesOnStartup,
+          icon: Symbols.notifications_active_rounded,
+          title: t.settings.autoCheckUpdatesOnStartup,
+          subtitle: t.settings.autoCheckUpdatesOnStartupDescription,
+        ),
+      ),
+    ];
+  }
+
+  Widget _buildDesktopBackgroundUpdateRow(BuildContext context, UpdateProvider updateProvider) {
+    final th = maybeTokens(context);
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final phase = updateProvider.phase;
+    final latestVersion = (updateProvider.updateInfo?['latestVersion'] as String?) ?? '';
+
+    switch (phase) {
+      case UpdatePhase.readyToRestart:
+        final readyVersion = updateProvider.readyVersion ?? latestVersion;
+        return _DesktopControlRow(
+          icon: Symbols.restart_alt_rounded,
+          iconColor: theme.colorScheme.primary,
+          title: t.update.restartToUpdate,
+          subtitle: t.update.readyToRestart(version: readyVersion),
+          trailing: _DesktopPillButton(
+            label: t.update.restartToUpdate,
+            active: true,
+            onPressed: () => unawaited(showRestartToUpdateDialog(context, updateProvider)),
+          ),
+        );
+
+      case UpdatePhase.restarting:
+        return _DesktopControlRow(
+          icon: Symbols.restart_alt_rounded,
+          iconColor: theme.colorScheme.primary,
+          title: t.update.restarting,
+          subtitle: t.update.preparingUpdate,
+          trailing: _DesktopPillButton(label: t.update.restarting, loading: true, enabled: false, onPressed: () {}),
+        );
+
+      case UpdatePhase.downloading:
+        final progress = updateProvider.downloadProgress;
+        final received = ByteFormatter.formatBytes(updateProvider.receivedBytes);
+        final total = updateProvider.totalBytes;
+        final progressLabel = (total != null && total > 0 && progress != null)
+            ? '$received / ${ByteFormatter.formatBytes(total)} (${(progress * 100).round()}%)'
+            : (updateProvider.receivedBytes > 0 ? received : '');
+        return _DesktopControlRow(
+          icon: Symbols.downloading_rounded,
+          title: t.update.downloading,
+          subtitle: '',
+          subtitleWidget: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(value: progress, minHeight: 5),
+              ),
+              if (progressLabel.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  progressLabel,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontSize: 11.5,
+                    color: th?.textMuted ?? scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          trailing: _DesktopPillButton(label: t.common.cancel, onPressed: updateProvider.cancelDownload),
+        );
+
+      case UpdatePhase.extracting:
+        return _DesktopControlRow(
+          icon: Symbols.folder_zip_rounded,
+          title: t.update.preparingUpdate,
+          subtitle: latestVersion.isNotEmpty ? t.update.versionAvailable(version: latestVersion) : t.update.extracting,
+          trailing: _DesktopPillButton(label: t.update.preparingUpdate, loading: true, enabled: false, onPressed: () {}),
+        );
+
+      case UpdatePhase.checking:
+        return _DesktopControlRow(
+          icon: Symbols.system_update_rounded,
+          title: t.settings.checkForUpdates,
+          subtitle: '正在检查是否有新的客户端版本…',
+          trailing: _DesktopPillButton(
+            label: t.settings.checkForUpdates,
+            loading: true,
+            enabled: false,
+            onPressed: () {},
+          ),
+        );
+
+      case UpdatePhase.available:
+        final hasAsset = updateProvider.desktopAsset != null;
+        return _DesktopControlRow(
+          icon: Symbols.system_update_rounded,
+          iconColor: Colors.orange,
+          title: t.settings.updateAvailable,
+          subtitle: hasAsset
+              ? '${t.update.versionAvailable(version: latestVersion)} · ${t.update.downloadInBackground}'
+              : t.update.versionAvailable(version: latestVersion),
+          trailing: _DesktopPillButton(
+            label: hasAsset ? t.update.downloadInBackground : t.update.viewRelease,
+            active: true,
+            onPressed: () {
+              if (hasAsset) {
+                unawaited(updateProvider.startBackgroundDownload());
+              } else {
+                final info = updateProvider.updateInfo;
+                if (info != null) {
+                  unawaited(
+                    showUpdateAvailableDialog(
+                      context,
+                      info,
+                      title: t.settings.updateAvailable,
+                      dismissLabel: t.common.close,
+                    ),
+                  );
+                }
+              }
+            },
+          ),
+        );
+
+      case UpdatePhase.error:
+        return _DesktopControlRow(
+          icon: Symbols.error_rounded,
+          iconColor: theme.colorScheme.error,
+          title: t.update.retry,
+          subtitle: updateProvider.errorMessage ?? t.update.checkFailed,
+          trailing: _DesktopPillButton(
+            label: t.update.retry,
+            danger: true,
+            onPressed: () {
+              if (updateProvider.desktopAsset != null) {
+                unawaited(updateProvider.startBackgroundDownload());
+              } else if (widget.onCheckForDesktopUpdates != null) {
+                unawaited(widget.onCheckForDesktopUpdates!(updateProvider));
+              }
+            },
+          ),
+        );
+
+      case UpdatePhase.idle:
+        return _DesktopControlRow(
+          icon: Symbols.check_circle_rounded,
+          title: t.settings.checkForUpdates,
+          subtitle: '检查是否有新的客户端版本可用',
+          trailing: _DesktopPillButton(
+            label: t.settings.checkForUpdates,
+            onPressed: () {
+              if (widget.onCheckForDesktopUpdates != null) {
+                unawaited(widget.onCheckForDesktopUpdates!(updateProvider));
+              }
+            },
+          ),
+        );
+    }
   }
 
   bool _hasAccountPreferences(BuildContext context) {
@@ -1951,6 +2221,8 @@ class _DesktopControlRow extends StatelessWidget {
     required this.subtitle,
     required this.trailing,
     this.monospaceSubtitle = false,
+    this.iconColor,
+    this.subtitleWidget,
   });
 
   final IconData icon;
@@ -1958,6 +2230,8 @@ class _DesktopControlRow extends StatelessWidget {
   final String subtitle;
   final Widget trailing;
   final bool monospaceSubtitle;
+  final Color? iconColor;
+  final Widget? subtitleWidget;
 
   @override
   Widget build(BuildContext context) {
@@ -1968,7 +2242,7 @@ class _DesktopControlRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
       child: Row(
         children: [
-          AppIcon(icon, size: 18, color: th?.textMuted ?? scheme.onSurfaceVariant),
+          AppIcon(icon, size: 18, color: iconColor ?? th?.textMuted ?? scheme.onSurfaceVariant),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -1976,16 +2250,17 @@ class _DesktopControlRow extends StatelessWidget {
               children: [
                 Text(title, style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 11.5,
-                    fontFamily: monospaceSubtitle ? 'Consolas' : null,
-                    color: th?.textMuted ?? scheme.onSurfaceVariant,
-                  ),
-                ),
+                subtitleWidget ??
+                    Text(
+                      subtitle,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 11.5,
+                        fontFamily: monospaceSubtitle ? 'Consolas' : null,
+                        color: th?.textMuted ?? scheme.onSurfaceVariant,
+                      ),
+                    ),
               ],
             ),
           ),

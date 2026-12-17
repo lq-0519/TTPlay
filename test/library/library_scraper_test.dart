@@ -324,7 +324,7 @@ void main() {
     await scraper.scrapePending(mountIds: {mount.id});
     final episode = (await repo.scannedEpisodes(show.id)).last.item;
     expect(episode.scrapedAt, isNull);
-    expect((await repo.scannedVersions(episode.id)).single.matchState, LibraryMatchStates.unmatched);
+    expect((await repo.scannedVersions(episode.id)).single.matchState, LibraryMatchStates.matched);
 
     // Subsequent automatic runs do not keep re-querying the missing episode.
     var totalSeen = -1;
@@ -340,7 +340,7 @@ void main() {
       ],
     );
     await scraper.requeueUnmatched();
-    await scraper.scrapePending(mountIds: {mount.id});
+    await scraper.scrapePending(mountIds: {mount.id}, retryMissingEpisodes: true);
     expect((await repo.scannedEpisodes(show.id)).map((e) => e.item.title), ['First', 'Second']);
     expect((await repo.versionsOf(episode.id)).single.matchState, LibraryMatchStates.matched);
     expect((await items(LibraryKinds.show)).single.title, 'Severance');
@@ -674,7 +674,7 @@ void main() {
     expect((await repo.scannedEpisodes(show.id)).single.item.libraryType, LibraryTypes.variety);
   });
 
-  test('matched show marks missing-episode files unmatched so startup scrape does not repeat them', () async {
+  test('matched show keeps numbered episodes matched even before episode metadata exists', () async {
     driver.files
       ..add('/TV/Show/Season 1/Show.S01E01.mkv')
       ..add('/TV/Show/Season 1/Show.S01E99.mkv');
@@ -688,8 +688,9 @@ void main() {
     final show = (await items(LibraryKinds.show)).single;
     final episodes = await repo.scannedEpisodes(show.id);
     expect((await repo.versionsOf(episodes[0].item.id)).single.matchState, LibraryMatchStates.matched);
-    expect((await repo.scannedVersions(episodes[1].item.id)).single.matchState, LibraryMatchStates.unmatched);
-    expect((await repo.videosInState(LibraryMatchStates.unmatched)).single.path, '/TV/Show/Season 1/Show.S01E99.mkv');
+    expect((await repo.scannedVersions(episodes[1].item.id)).single.matchState, LibraryMatchStates.matched);
+    expect(episodes[1].item.scrapedAt, isNull);
+    expect(await repo.videosInState(LibraryMatchStates.unmatched), isEmpty);
 
     tmdb.calls.clear();
     var queued = -1;
@@ -821,6 +822,106 @@ void main() {
     expect(summary.matched, 1);
     expect(bangumi.calls, isEmpty);
     expect(tmdb.calls, ['show:繁花:']);
+  });
+
+  test('ongoing show with newly aired episodes marks all 4 matched and lazy-hydrates when TMDB catches up', () async {
+    for (var i = 1; i <= 4; i++) {
+      driver.files.add('/TV/隐瞒之事 (2026)/Season 1/隐瞒之事 - S01E0$i - 第 $i 集.mkv');
+    }
+    await scan();
+    tmdb.results['隐瞒之事'] = [tmdb.hit('254364', '隐瞒之事', year: 2026)];
+    tmdb.details['254364'] = const ScrapedTitle(source: 'tmdb', tmdbId: '254364', title: '隐瞒之事', totalEpisodes: 1);
+    tmdb.seasons['254364/1'] = const ScrapedSeason(
+      number: 1,
+      totalEpisodes: 1,
+      episodes: [ScrapedEpisode(number: 1, title: '第 1 集', summary: '首播集')],
+    );
+
+    final first = await scraper.scrapePending();
+    expect(first.matched, 1);
+    expect(await repo.videosInState(LibraryMatchStates.unmatched), isEmpty);
+    expect((await repo.videosInState(LibraryMatchStates.matched)).length, 4);
+
+    final show = (await items(LibraryKinds.show)).single;
+    expect((await repo.episodesOfShow(show.id)).map((e) => e.item.episodeNumber), [1, 2, 3, 4]);
+
+    // Normal subsequent scans do not repeat TMDB requests while TMDB still has only 1 episode.
+    tmdb.calls.clear();
+    final second = await scraper.scrapePending();
+    expect(second.hasChanges, isFalse);
+    expect(tmdb.calls, isEmpty);
+
+    // Later TMDB adds episodes 2..4; lazy hydration on the season fills metadata and grows totalEpisodes.
+    tmdb.details['254364'] = const ScrapedTitle(source: 'tmdb', tmdbId: '254364', title: '隐瞒之事', totalEpisodes: 4);
+    tmdb.seasons['254364/1'] = const ScrapedSeason(
+      number: 1,
+      totalEpisodes: 4,
+      episodes: [
+        ScrapedEpisode(number: 1, title: '第 1 集', summary: '首播集'),
+        ScrapedEpisode(number: 2, title: '第 2 集', summary: '剧情 2'),
+        ScrapedEpisode(number: 3, title: '第 3 集', summary: '剧情 3'),
+        ScrapedEpisode(number: 4, title: '第 4 集', summary: '剧情 4'),
+      ],
+    );
+    final season = (await repo.scannedChildren(show.id)).single.item;
+    expect(await scraper.hydrateWorkDetailsById(season.id), isTrue);
+
+    final refreshedSeason = (await repo.getItem(season.id))!.item;
+    expect(refreshedSeason.totalEpisodes, 4);
+    expect((await repo.scannedEpisodes(show.id)).map((e) => e.item.title), ['第 1 集', '第 2 集', '第 3 集', '第 4 集']);
+  });
+
+  test('matched show with empty season episode list keeps all numbered episodes matched', () async {
+    driver.files
+      ..add('/TV/问心2/Season 1/问心2.S01E01.mkv')
+      ..add('/TV/问心2/Season 1/问心2.S01E02.mkv');
+    await scan();
+    tmdb.results['问心2'] = [tmdb.hit('36675848', '问心2')];
+    tmdb.details['36675848'] = const ScrapedTitle(source: 'tmdb', tmdbId: '36675848', title: '问心2');
+    tmdb.seasons['36675848/1'] = const ScrapedSeason(number: 1, episodes: []);
+
+    final summary = await scraper.scrapePending();
+    expect(summary.matched, 1);
+    expect((await repo.videosInState(LibraryMatchStates.matched)).length, 2);
+    expect(await repo.videosInState(LibraryMatchStates.unmatched), isEmpty);
+  });
+
+  test('scrapePending automatically recovers numbered unmatched episodes of already-matched shows', () async {
+    driver.files
+      ..add('/TV/隐瞒之事 (2026)/Season 1/隐瞒之事 - S01E01.mkv')
+      ..add('/TV/隐瞒之事 (2026)/Season 1/隐瞒之事 - S01E02.mkv')
+      ..add('/TV/隐瞒之事 (2026)/Season 1/隐瞒之事 - S01E03.mkv')
+      ..add('/Movies/Unmatched Film.mkv');
+    await scan();
+    tmdb.results['隐瞒之事'] = [tmdb.hit('254364', '隐瞒之事', year: 2026)];
+    tmdb.details['254364'] = const ScrapedTitle(source: 'tmdb', tmdbId: '254364', title: '隐瞒之事', totalEpisodes: 1);
+    tmdb.seasons['254364/1'] = const ScrapedSeason(number: 1, episodes: [ScrapedEpisode(number: 1, title: '第 1 集')]);
+
+    await scraper.scrapePending();
+    final show = (await items(LibraryKinds.show)).single;
+    final episodes = await repo.scannedEpisodes(show.id);
+    // Simulate legacy bug state: E02 is unmatched (unlocked) and E03 is manually unmatched (locked).
+    await (db.update(db.libraryFiles)..where((t) => t.itemId.equals(episodes[1].item.id))).write(
+      const LibraryFilesCompanion(matchState: Value(LibraryMatchStates.unmatched), matchLocked: Value(false)),
+    );
+    await (db.update(db.libraryFiles)..where((t) => t.itemId.equals(episodes[2].item.id))).write(
+      const LibraryFilesCompanion(matchState: Value(LibraryMatchStates.unmatched), matchLocked: Value(true)),
+    );
+
+    tmdb.calls.clear();
+    final recovery = await scraper.scrapePending();
+    expect(recovery.matched, 1);
+    expect(recovery.hasChanges, isTrue);
+    expect(tmdb.calls, isEmpty);
+    expect((await repo.scannedVersions(episodes[1].item.id)).single.matchState, LibraryMatchStates.matched);
+    expect((await repo.scannedVersions(episodes[2].item.id)).single.matchState, LibraryMatchStates.unmatched);
+    expect(
+      (await repo.videosInState(LibraryMatchStates.unmatched)).map((f) => f.path).toSet(),
+      {'/Movies/Unmatched Film.mkv', '/TV/隐瞒之事 (2026)/Season 1/隐瞒之事 - S01E03.mkv'},
+    );
+
+    final second = await scraper.scrapePending();
+    expect(second.hasChanges, isFalse);
   });
 }
 

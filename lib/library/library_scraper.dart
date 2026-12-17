@@ -184,11 +184,13 @@ class LibraryScraper {
   Future<ScrapeSummary> scrapePending({
     Set<String>? mountIds,
     bool refreshMatched = false,
+    bool retryMissingEpisodes = false,
     bool allowKindChange = true,
     int? refreshBeforeMs,
     bool Function()? isCancelled,
     void Function(int done, int total)? onProgress,
   }) async {
+    final recoveredShows = await _recoverMatchedShowEpisodes(mountIds: mountIds);
     final items = _db.libraryItems;
     final files = _db.libraryFiles;
     final pending = items.metadataSource.isNull() & items.scrapedAt.isNull();
@@ -206,8 +208,26 @@ class LibraryScraper {
         );
     }
 
+    JoinedSelectStatement<HasResultSet, dynamic> missingEpisodeShowsQuery() {
+      final eps = _db.alias(items, 'scrape_ep_missing');
+      return _db.selectOnly(files).join([innerJoin(eps, eps.id.equalsExp(files.itemId))])
+        ..addColumns([eps.showId])
+        ..where(
+          (mountIds == null ? const Constant(true) : files.mountId.isIn(mountIds)) &
+              files.role.equals(LibraryFileRoles.video) &
+              files.matchState.equals(LibraryMatchStates.matched) &
+              eps.kind.equals(LibraryKinds.episode) &
+              eps.showId.isNotNull() &
+              eps.scrapedAt.isNull() &
+              eps.locked.equals(false),
+        );
+    }
+
     final pendingMountedTitles = mountedTitlesQuery(pendingOnly: true);
     final allMountedTitles = refreshMatched ? mountedTitlesQuery(pendingOnly: false) : null;
+    final missingEpisodeShows = retryMissingEpisodes ? missingEpisodeShowsQuery() : null;
+    Expression<bool> hasMissingEpisodes(dynamic t) =>
+        missingEpisodeShows == null ? const Constant(false) : (t.id.isInQuery(missingEpisodeShows) as Expression<bool>);
     final queue =
         await (_db.select(items)
               ..where((t) {
@@ -216,7 +236,8 @@ class LibraryScraper {
                   if (!refreshMatched) {
                     return isTitle &
                         ((pending & t.locked.equals(false)) |
-                            (t.metadataSource.isNotNull() & t.id.isInQuery(pendingMountedTitles)));
+                            (t.metadataSource.isNotNull() &
+                                (t.id.isInQuery(pendingMountedTitles) | hasMissingEpisodes(t))));
                   }
                   final refreshAge = refreshBeforeMs == null
                       ? const Constant(true)
@@ -225,16 +246,19 @@ class LibraryScraper {
                       ((pending & t.locked.equals(false)) |
                           (t.metadataSource.isNotNull() &
                               (t.id.isInQuery(pendingMountedTitles) |
+                                  hasMissingEpisodes(t) |
                                   (t.id.isInQuery(allMountedTitles!) & t.locked.equals(false) & refreshAge))));
                 }
                 if (!refreshMatched) {
-                  return isTitle & t.id.isInQuery(pendingMountedTitles);
+                  return isTitle &
+                      (t.id.isInQuery(pendingMountedTitles) | (t.metadataSource.isNotNull() & hasMissingEpisodes(t)));
                 }
                 if (refreshBeforeMs == null) {
                   return isTitle & t.id.isInQuery(allMountedTitles!) & t.locked.equals(false);
                 }
                 return isTitle &
-                    (((t.locked.equals(false) | t.metadataSource.isNotNull()) & t.id.isInQuery(pendingMountedTitles)) |
+                    (((t.locked.equals(false) | t.metadataSource.isNotNull()) &
+                            (t.id.isInQuery(pendingMountedTitles) | hasMissingEpisodes(t))) |
                         (t.locked.equals(false) &
                             t.id.isInQuery(allMountedTitles!) &
                             (t.scrapedAt.isNull() | t.scrapedAt.isSmallerThanValue(refreshBeforeMs))));
@@ -242,7 +266,7 @@ class LibraryScraper {
               ..orderBy([(t) => OrderingTerm.asc(t.id)]))
             .get();
 
-    var matched = 0;
+    var matched = recoveredShows;
     var unmatched = 0;
     var merged = 0;
     var skipped = 0;
@@ -1098,7 +1122,10 @@ class LibraryScraper {
         summary: (seasonRow.summary != null && seasonRow.summary!.isNotEmpty && missingSummaryOnly)
             ? const Value.absent()
             : Value(season.summary),
-        totalEpisodes: (missingSummaryOnly && seasonRow.totalEpisodes != null)
+        totalEpisodes:
+            (missingSummaryOnly &&
+                seasonRow.totalEpisodes != null &&
+                (seasonTotal == null || seasonTotal <= seasonRow.totalEpisodes!))
             ? const Value.absent()
             : Value(seasonTotal),
         posterSource: keepSeasonPoster ? const Value.absent() : Value(season.posterSource),
@@ -1458,7 +1485,8 @@ class LibraryScraper {
     final nextStudio = (root.studio == null || root.studio!.isEmpty) ? details.studio : null;
     final nextRating = root.rating == null ? details.rating : null;
     final nextRuntimeMs = root.runtimeMs == null ? details.runtimeMs : null;
-    final nextTotalEpisodes = root.totalEpisodes == null && (details.totalEpisodes ?? 0) > 0
+    final nextTotalEpisodes =
+        (details.totalEpisodes ?? 0) > 0 && (root.totalEpisodes == null || details.totalEpisodes! > root.totalEpisodes!)
         ? details.totalEpisodes
         : null;
     final skipRemoteArtwork = _usesDynamicArtwork(root.workKey);
@@ -1631,16 +1659,67 @@ class LibraryScraper {
 
   // ─── Files and merging ─────────────────────────────────────────────────
 
-  Future<List<int>> _leafIds(LibraryItemRow item, {bool withMetadataOnly = false}) async {
+  Future<int> _recoverMatchedShowEpisodes({Set<String>? mountIds}) async {
+    if (mountIds != null && mountIds.isEmpty) return 0;
+    final items = _db.libraryItems;
+    final files = _db.libraryFiles;
+    final eps = _db.alias(items, 'recover_ep');
+    final shows = _db.alias(items, 'recover_show');
+    final rows =
+        await (_db.selectOnly(files).join([
+                innerJoin(eps, eps.id.equalsExp(files.itemId)),
+                innerJoin(shows, shows.id.equalsExp(eps.showId)),
+              ])
+              ..addColumns([files.id, shows.id, shows.workKey, eps.seasonNumber, eps.episodeNumber])
+              ..where(
+                (mountIds == null ? const Constant(true) : files.mountId.isIn(mountIds)) &
+                    files.role.equals(LibraryFileRoles.video) &
+                    files.matchState.equals(LibraryMatchStates.unmatched) &
+                    files.matchLocked.equals(false) &
+                    eps.kind.equals(LibraryKinds.episode) &
+                    eps.episodeNumber.isNotNull() &
+                    eps.libraryType.isNotValue(LibraryTypes.pending) &
+                    shows.kind.equals(LibraryKinds.show) &
+                    shows.libraryType.isNotValue(LibraryTypes.pending) &
+                    shows.metadataSource.isNotNull() &
+                    shows.workKey.isNotNull(),
+              ))
+            .get();
+    if (rows.isEmpty) return 0;
+
+    final recoveredShows = <int>{};
+    await _db.transaction(() async {
+      for (final row in rows) {
+        final fileId = row.read(files.id)!;
+        final showId = row.read(shows.id)!;
+        final workKey = row.read(shows.workKey)!;
+        final seasonNumber = row.read(eps.seasonNumber);
+        final episodeNumber = row.read(eps.episodeNumber)!;
+        recoveredShows.add(showId);
+        await (_db.update(files)..where((t) => t.id.equals(fileId))).write(
+          LibraryFilesCompanion(
+            matchState: const Value(LibraryMatchStates.matched),
+            workKey: Value(workKey),
+            syncSeasonNumber: Value(seasonNumber),
+            syncEpisodeNumber: Value(episodeNumber),
+          ),
+        );
+      }
+    });
+    appLogger.i('Recovered ${rows.length} numbered episode file(s) across ${recoveredShows.length} matched show(s)');
+    return recoveredShows.length;
+  }
+
+  Future<List<int>> _leafIds(LibraryItemRow item, {bool withEpisodeNumberOnly = false}) async {
     if (item.kind != LibraryKinds.show) return [item.id];
     return [
       for (final episode in await _repo.scannedEpisodes(item.id, withDetails: false))
-        if (!withMetadataOnly || episode.item.scrapedAt != null) episode.item.id,
+        if (!withEpisodeNumberOnly || episode.item.episodeNumber != null) episode.item.id,
     ];
   }
 
   Future<int> _setFilesState(LibraryItemRow item, String state, {bool locked = false}) async {
-    final leaves = await _leafIds(item, withMetadataOnly: !locked && state == LibraryMatchStates.matched);
+    final leaves = await _leafIds(item, withEpisodeNumberOnly: !locked && state == LibraryMatchStates.matched);
     if (leaves.isEmpty) return 0;
     return (_db.update(_db.libraryFiles)..where(
           (t) =>

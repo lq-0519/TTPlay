@@ -307,7 +307,12 @@ class _SettingsScreenState extends State<SettingsScreen> with FocusableTab, Moun
             onImportSettings: _showImportSettingsDialog,
             onOpenManageLibraries: () => showLibraryManagementSheet(sheetContext),
             onOpenBackgroundDiagnostics: _openBackgroundDiagnostics,
-            updateSectionBuilder: UpdateService.isUpdateCheckAvailable ? (_) => _buildUpdateSection() : null,
+            showUpdates: UpdateService.isUpdateCheckAvailable,
+            isCheckingForUpdate: _isCheckingForUpdate,
+            updateInfo: _updateInfo,
+            onCheckForUpdates: _checkForUpdates,
+            onShowUpdateDialog: _showUpdateDialog,
+            onCheckForDesktopUpdates: _checkForDesktopUpdates,
           ),
         ),
       );
