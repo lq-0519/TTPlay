@@ -26,6 +26,7 @@ import '../../utils/platform_detector.dart';
 import '../../widgets/app_icon.dart';
 import '../../widgets/library_scan_controls.dart';
 import '../../widgets/source_settings_page.dart';
+import 'apple_tv_quark_setup.dart';
 import 'mount_edit_screen.dart';
 import 'quark_account_details.dart';
 import 'storage_browser_screen.dart';
@@ -76,7 +77,8 @@ String? mountLocationSummary(StorageMount mount) {
       final sub = StoragePath.normalize(mount.configString(MountKeys.rootPath) ?? '');
       return '$host/$share${sub == StoragePath.root ? '' : sub}';
     case StorageKind.quark:
-      return null;
+      final path = mount.configString(MountKeys.rootFolderPath);
+      return path == StoragePath.root ? null : path;
   }
 }
 
@@ -170,6 +172,7 @@ class _MountsScreenState extends State<MountsScreen> {
   Widget build(BuildContext context) {
     final manager = context.read<MountManager>();
     final isTv = PlatformDetector.isTV();
+    final isAppleTv = PlatformDetector.isAppleTV();
     final isDesktop = !isTv && PlatformDetector.isDesktop(context);
     return StreamBuilder<List<StorageMount>>(
       stream: manager.registry.watch(),
@@ -190,9 +193,13 @@ class _MountsScreenState extends State<MountsScreen> {
           desktopTwoColumn: widget.desktopTwoColumn || PlatformDetector.isDesktopNonTv(context) || isTv,
           emptyIcon: Symbols.hard_drive_rounded,
           emptyTitle: t.storage.emptyTitle,
-          emptyDescription: isTv ? '还没有已同步的存储挂载。请在电脑或手机端登录同一账号添加后自动同步。' : t.storage.empty,
-          addLabel: t.storage.addMount,
-          onAdd: isTv ? null : () => _edit(context),
+          emptyDescription: isAppleTv
+              ? '在这台电视上扫码连接夸克网盘，不需要登录 TTPlay 账号。'
+              : isTv
+              ? '还没有已同步的存储挂载。请在电脑或手机端登录同一账号添加后自动同步。'
+              : t.storage.empty,
+          addLabel: isAppleTv ? appleTvQuarkSetupLabel : t.storage.addMount,
+          onAdd: isAppleTv ? () => unawaited(openAppleTvQuarkSetup(context)) : (isTv ? null : () => _edit(context)),
           isLoading: !snapshot.hasData,
           itemCount: mounts.length,
           itemBuilder: (context, index) => _buildMountCard(

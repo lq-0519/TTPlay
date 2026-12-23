@@ -41,6 +41,7 @@ import '../widgets/app_menu.dart';
 import '../widgets/clickable_cursor.dart';
 import '../widgets/loading_indicator_box.dart';
 import 'auth/device_login_screen.dart';
+import 'storage/apple_tv_quark_setup.dart';
 import 'storage/lan_devices_screen.dart';
 import 'storage/library_preview_screen.dart';
 import 'storage/mount_edit_screen.dart';
@@ -138,6 +139,9 @@ class _DiscoverScreenState extends State<DiscoverScreen>
   final _hubFocusMemory = HubFocusMemory();
 
   late FocusNode _heroFocusNode;
+
+  /// 首页没有影片时，接收遥控器从侧栏或顶部工具栏移入的焦点。
+  final _quarkSetupFocusNode = FocusNode(debugLabel: 'apple_tv_quark_setup');
   final _actionBarKey = GlobalKey<FocusableActionBarState>();
   final _serverActivitiesButtonKey = GlobalKey<ServerActivitiesButtonState>();
   final _remoteMenuButtonKey = GlobalKey();
@@ -295,7 +299,13 @@ class _DiscoverScreenState extends State<DiscoverScreen>
         _pendingTvBrowseRailFocus = false;
         return;
       }
-      if (_tvBrowseHubs.isEmpty) return;
+      if (_tvBrowseHubs.isEmpty) {
+        if (PlatformDetector.isAppleTV() && !_railClaimAbandoned && _quarkSetupFocusNode.context != null) {
+          _pendingTvBrowseRailFocus = false;
+          _quarkSetupFocusNode.requestFocus();
+        }
+        return;
+      }
       final rail = _tvBrowseRailKey.currentState;
       if (rail == null) return;
       _claimTvBrowseRail(rail);
@@ -414,7 +424,10 @@ class _DiscoverScreenState extends State<DiscoverScreen>
 
     // On initial load, focus content so the user doesn't start on the toolbar
     if (!_initialLoadComplete) {
-      if (PlatformDetector.isTV() && (_onDeck.isNotEmpty || _hubs.isNotEmpty)) {
+      if (PlatformDetector.isTV() &&
+          (_onDeck.isNotEmpty ||
+              _hubs.isNotEmpty ||
+              (PlatformDetector.isAppleTV() && !_isLoading && !_areHubsLoading && _errorMessage == null))) {
         _initialLoadComplete = true;
         _focusTvBrowseRailWhenReady(initial: true);
       } else if (!PlatformDetector.isTV() && _onDeck.isNotEmpty) {
@@ -523,6 +536,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
     _scrollController.dispose();
     _heroFocusNode.removeListener(_onHeroFocusChanged);
     _heroFocusNode.dispose();
+    _quarkSetupFocusNode.dispose();
     super.dispose();
   }
 
@@ -1533,6 +1547,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
     final showServerNameOnHubs = svc.read(SettingsService.showServerNameOnHubs);
     final hubsSpanMultipleServers = _hubsSpanMultipleServers();
     final browseHubs = _tvBrowseHubs;
+    final isAppleTv = PlatformDetector.isAppleTV();
 
     return TvSpotlightScaffold(
       hubs: browseHubs,
@@ -1556,8 +1571,14 @@ class _DiscoverScreenState extends State<DiscoverScreen>
           if (!_isLoading && _errorMessage == null && browseHubs.isEmpty && !_areHubsLoading)
             EmptyStateWidget(
               message: t.discover.noContentAvailable,
-              subtitle: t.discover.addMediaToLibraries,
+              subtitle: isAppleTv ? '用手机夸克 App 扫码，再选择要加入媒体库的文件夹。' : t.discover.addMediaToLibraries,
               icon: Symbols.movie_rounded,
+              onAction: isAppleTv ? () => unawaited(openAppleTvQuarkSetup(context)) : null,
+              actionLabel: appleTvQuarkSetupLabel,
+              actionFocusNode: _quarkSetupFocusNode,
+              onActionNavigateUp: _focusTopActions,
+              onActionNavigateLeft: _navigateToSidebar,
+              onActionBack: _navigateToSidebar,
             ),
           if (browseHubs.isNotEmpty)
             Positioned(

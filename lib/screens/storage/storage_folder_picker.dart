@@ -15,17 +15,27 @@ import 'quark_device_limit_dialog.dart';
 /// Lets the user walk [driver]'s folders and pick one. Resolves with the
 /// chosen directory (the root has path `/` and may carry no id), or null when
 /// dismissed. The caller owns [driver] and closes it.
-Future<StorageEntry?> showStorageFolderPicker(BuildContext context, {required StorageDriver driver}) {
+///
+/// [allowRootSelection] 为 `false` 时，只能在目录读取成功后确认子目录，
+/// 避免电视端首次连接时误将整个网盘加入媒体库。
+Future<StorageEntry?> showStorageFolderPicker(
+  BuildContext context, {
+  required StorageDriver driver,
+  bool allowRootSelection = true,
+}) {
   return showDialog<StorageEntry>(
     context: context,
-    builder: (_) => _FolderPickerDialog(driver: driver),
+    builder: (_) => _FolderPickerDialog(driver: driver, allowRootSelection: allowRootSelection),
   );
 }
 
 class _FolderPickerDialog extends StatefulWidget {
-  const _FolderPickerDialog({required this.driver});
+  const _FolderPickerDialog({required this.driver, required this.allowRootSelection});
 
   final StorageDriver driver;
+
+  /// 是否允许将整个存储根目录作为扫描范围。
+  final bool allowRootSelection;
 
   @override
   State<_FolderPickerDialog> createState() => _FolderPickerDialogState();
@@ -106,7 +116,11 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        atRoot ? t.storage.rootFolder : _current.path,
+                        atRoot && !widget.allowRootSelection
+                            ? '请选择一个要加入媒体库的文件夹'
+                            : atRoot
+                            ? t.storage.rootFolder
+                            : _current.path,
                         style: theme.textTheme.titleSmall,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -197,10 +211,19 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
             onPressed: _close,
             child: TextButton(onPressed: _close, child: Text(t.common.cancel)),
           ),
-          FocusableButton(
-            useBackgroundFocus: true,
-            onPressed: _choose,
-            child: FilledButton(onPressed: _choose, child: Text(t.storage.selectThisFolder)),
+          FutureBuilder<List<StorageEntry>>(
+            future: _children,
+            builder: (context, snapshot) {
+              final canChoose =
+                  widget.allowRootSelection ||
+                  (!atRoot && snapshot.connectionState == ConnectionState.done && snapshot.hasData);
+              return FocusableButton(
+                autofocus: canChoose && !widget.allowRootSelection && snapshot.data?.isEmpty == true,
+                useBackgroundFocus: true,
+                onPressed: canChoose ? _choose : null,
+                child: FilledButton(onPressed: canChoose ? _choose : null, child: Text(t.storage.selectThisFolder)),
+              );
+            },
           ),
         ],
       ),

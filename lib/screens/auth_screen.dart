@@ -206,7 +206,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.tvFirstRun && !widget.databaseRecoveryRequired) {
+    if (widget.tvFirstRun && !widget.databaseRecoveryRequired && !PlatformDetector.isAppleTV()) {
       return DeviceLoginScreen(
         tv: true,
         onSkip: () => unawaited(_selectOfflineMode()),
@@ -370,7 +370,7 @@ class _AuthScreenState extends State<AuthScreen> {
         ),
         const SizedBox(height: 6),
         Text(
-          '添加媒体源、刮削和播放。',
+          PlatformDetector.isAppleTV() ? '可连接夸克网盘，无需登录 TTPlay 账号。' : '添加媒体源、刮削和播放。',
           style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           textAlign: TextAlign.center,
         ),
